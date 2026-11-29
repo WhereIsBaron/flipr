@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.50.0
+// @version      2.51.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -46,7 +46,7 @@
 // their own row), and the whole document is deleted when sync is turned off.
 // Nothing uploads until the user opts in. Keep it that way.
 // ---------------------------------------------------------------------------
-// See CHANGELOG.md for full version history.
+// See CHANGELOG_FORUM.html (public) / CHANGELOG_PRIVATE.md (private) for version history.
 //
 // The listing-page price-field detection is still a best-effort DOM
 // heuristic (Torn's sell form wasn't available live while writing this).
@@ -62,7 +62,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.50.0';
+  const SCRIPT_VERSION = '2.51.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -81,6 +81,9 @@
   // never-sold. Its own key; NEVER touches the frozen sales totals. Each record
   // snapshots the exact lots it removed so an undo re-adds them byte-for-byte.
   const DISPOSALS_KEY = 'flipr_disposals_v1';
+  // One-time first-run import of the days before FLIPR was installed (see
+  // runFirstRunBackfill). Holds { done, at, pages, capped, imported, attempts }.
+  const BACKFILL_KEY = 'flipr_backfill_v1';
   const PENDING_TICKETS_KEY = 'flipr_pending_tickets_v2';
   // Realized-profit ledger (see the SALES TRACKER section). Forward-only from the
   // build that introduced it: a detected sale is matched FIFO against open lots at
@@ -90,6 +93,7 @@
   const RECENT_SALES_MAX = 200; // cap on the per-sale detail list; the running totals are uncapped
   const SALES_ROWS_SHOWN = 30; // how many of those rows are actually DRAWN (perf; totals cover all)
   const DAILY_ROWS_SHOWN = 30; // how many recent days the "Profit by day" list draws
+  const ITEM_ROWS_SHOWN = 25; // how many items the "Profit by item" list draws
 
   // Durable diagnostics (see the DIAGNOSTICS section). Persisted to its own key and
   // synced, so a "nothing is being recorded" bug shows its failing gate in the
@@ -123,7 +127,7 @@
   // item-name cache (flipr_item_catalog_v1).
   const CLOUD_SYNC_KEYS = [
     STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, LOG_STATE_KEY,
-    PROCESSED_LOG_IDS_KEY, PROCESSED_TRADES_KEY, PENDING_TICKETS_KEY, SETTINGS_KEY,
+    PROCESSED_LOG_IDS_KEY, PROCESSED_TRADES_KEY, PENDING_TICKETS_KEY, SETTINGS_KEY, BACKFILL_KEY,
     // Diagnostics ride along so a maintainer can read WHY a device records nothing
     // straight from that device's own cloud doc. Pure diagnostics (see DIAG_KEY).
     DIAG_KEY,
@@ -170,6 +174,9 @@
   // visible, and no later fetch can see it (confirmed via debug export:
   // fetchedCount 0 on every poll while real purchases sat in the visible log).
   const LOG_POLL_LOOKBACK_SECONDS = 15 * 60;
+  const BACKFILL_DAYS = 7; // first-run import window, ending just before FLIPR's first record
+  const BACKFILL_MAX_PAGES = 40; // x100 log entries; a heavy week can exceed it (state.capped)
+  const BACKFILL_PAGE_GAP_MS = 2000; // ~30 calls/min, well under Torn's 100/min per user
   const PROCESSED_LOG_IDS_MAX = 3000; // FIFO cap on remembered API log-entry ids (plenty of headroom over any single session)
 
   // Torn's standard Item Market sales tax (live since 2025-06-22). Anonymous
@@ -235,6 +242,21 @@
   // after a successful write; it is a no-op until (and unless) the user turns sync
   // on. Declared here so the savers can reference it before that section is parsed.
   let cloudTouch = () => {};
+  // Torn rejected the saved key (2 = wrong key, 16 = can't read the log). Mirrors
+  // logPollFatalError but is declared up here so refreshStatusLine can read it during
+  // init without hitting that `let`'s TDZ (it is declared far below).
+  let apiKeyRejected = 0; // 0 = fine, else the Torn error code
+  // True while the first-run backfill replays old log entries: no toast per item and
+  // no re-render per item (one summary toast + one render when it finishes).
+  let importQuiet = false;
+  // While the backfill replays, only lots bought at/before this ms (the import window
+  // end) exist as far as matching and merging are concerned, so an old pre-install sale
+  // can never eat (or merge with) stock bought after install. 0 = not importing.
+  let importCutoffMs = 0;
+  // The log timestamp of the entry being replayed, so imported lots get their real
+  // buy time at creation (FIFO sorts by lot.ts).
+  let importEntryTsMs = 0;
+  function importHidesLot(l) { return importCutoffMs > 0 && !(Number(l && l.ts) <= importCutoffMs); }
 
   ////////////////////////////////////////////////////////////////////////////
   ////  DIAGNOSTICS (persisted + synced health/error trace)
@@ -586,6 +608,56 @@
   function emptyDayBucket() {
     return { profit: 0, proceeds: 0, cost: 0, fee: 0, count: 0 };
   }
+  // Permanent per-item ledger (salesData.items, keyed by item name) - the same
+  // frozen-accumulator pattern as `daily`: recordSale adds, unbookSale reverses, it is
+  // never trimmed, so "which items made/lost me the most" outlives the 200-row recent
+  // cap. m* = the flip-matched (known cost) portion; qty/proceeds/fee = the whole sale.
+  // Manual cost bases are folded in at render time, never written here.
+  function emptyItemBucket() {
+    return { qty: 0, count: 0, proceeds: 0, fee: 0, mQty: 0, mProceeds: 0, mCost: 0, profit: 0, firstTs: null, lastTs: null };
+  }
+  // sign 1 books one sale record into its item bucket, -1 takes it back out.
+  function bookItemSale(items, r, sign) {
+    const name = String((r && r.itemName) || '').trim();
+    if (!name) return;
+    const qty = Number(r.qty) || 0;
+    const proceeds = Number(r.proceeds) || 0;
+    const mQty = Number(r.matchedQty) || 0;
+    const unit = qty > 0 ? proceeds / qty : 0;
+    let b = items[name];
+    if (!b) {
+      if (sign < 0) return;
+      b = emptyItemBucket();
+      items[name] = b;
+    }
+    b.qty += sign * qty;
+    b.count += sign;
+    b.proceeds += sign * proceeds;
+    b.fee += sign * (Number(r.fee) || 0);
+    b.mQty += sign * mQty;
+    b.mProceeds += sign * unit * mQty;
+    b.mCost += sign * (Number(r.matchedCost) || 0);
+    b.profit += sign * (Number(r.profit) || 0);
+    const ts = Number(r.ts);
+    if (sign > 0 && Number.isFinite(ts) && ts > 0) {
+      b.firstTs = b.firstTs == null ? ts : Math.min(b.firstTs, ts);
+      b.lastTs = b.lastTs == null ? ts : Math.max(b.lastTs, ts);
+    }
+    if (b.count <= 0) delete items[name];
+  }
+  // First load after this ledger was added (or a snapshot from before it): seed it from
+  // whatever recent rows still exist, so existing users see something straight away.
+  function seedItemLedger(recent) {
+    const items = {};
+    for (const r of (recent || [])) bookItemSale(items, r, 1);
+    return items;
+  }
+  function itemLedger() {
+    if (!salesData.items || typeof salesData.items !== 'object' || Array.isArray(salesData.items)) {
+      salesData.items = seedItemLedger(salesData.recent);
+    }
+    return salesData.items;
+  }
   function emptySalesTotals() {
     return {
       realizedProfit: 0, // matchedProceeds - matchedCost, the number the user asked for
@@ -624,9 +696,12 @@
           d.count += 1;
         }
       }
-      return { totals, recent, daily };
+      const items = (parsed && parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items))
+        ? parsed.items
+        : seedItemLedger(recent);
+      return { totals, recent, daily, items };
     } catch (e) {
-      return { totals: emptySalesTotals(), recent: [], daily: {} };
+      return { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     }
   }
   function saveSales(data) {
@@ -1200,6 +1275,7 @@
     const existing = lots.find(
       (l) =>
         l.qty > 0 &&
+        !importHidesLot(l) &&
         normalize(l.itemName) === normalize(itemName) &&
         Math.round(l.unitCost) === Math.round(unitCost) &&
         (l.statsKey ?? null) === statsKey
@@ -1219,7 +1295,7 @@
       itemName,
       qty,
       unitCost,
-      ts: Date.now(),
+      ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : Date.now(),
       source: source || 'unknown', // 'dom-text' (instant page-text read) or 'api-log:<entryId>' (API poll)
       stats, // { dmg, acc } best-effort DOM read, or null if not captured/not applicable
       statsKey,
@@ -1646,6 +1722,7 @@
       day.count = Math.max(0, (day.count || 0) - 1);
       if (day.count <= 0) delete salesData.daily[key];
     }
+    bookItemSale(itemLedger(), r, -1);
   }
 
   // Delete a sale from Recent Sales and put everything back as if it
@@ -1852,11 +1929,11 @@
     qty = Number(qty);
     unitCost = Number(unitCost);
     if (!(qty > 0) || !(unitCost >= 0)) return;
-    const existing = pointsLots.find((p) => Math.round(p.unitCost) === Math.round(unitCost));
+    const existing = pointsLots.find((p) => !importHidesLot(p) && Math.round(p.unitCost) === Math.round(unitCost));
     if (existing) {
       existing.qty += qty;
     } else {
-      pointsLots.push({ qty, unitCost, ts: Date.now() });
+      pointsLots.push({ qty, unitCost, ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : Date.now() });
     }
     savePointsStats(pointsLots);
   }
@@ -1887,7 +1964,7 @@
   // Holdings. Points bought before FLIPR was tracking (or on another account) match
   // nothing and come back as untracked proceeds, same rule as items.
   function consumePointsForSale(qty) {
-    const oldestFirst = [...pointsLots].sort((a, b) => a.ts - b.ts);
+    const oldestFirst = pointsLots.filter((p) => !importHidesLot(p)).sort((a, b) => a.ts - b.ts);
     let remaining = Number(qty) || 0;
     let matchedQty = 0;
     let matchedCost = 0;
@@ -1992,7 +2069,7 @@
     // exactly one unit from the lot that holds it.
     if (saleUid != null && remaining > 0) {
       const exact = lots.find(
-        (l) => l.qty > 0 && normalize(l.itemName) === key && Array.isArray(l.uids) && l.uids.includes(saleUid)
+        (l) => l.qty > 0 && !importHidesLot(l) && normalize(l.itemName) === key && Array.isArray(l.uids) && l.uids.includes(saleUid)
       );
       if (exact) {
         matchedQty += 1;
@@ -2007,7 +2084,7 @@
     // Stage 2: FIFO by name for the remainder.
     if (remaining > 0) {
       const candidates = lots
-        .filter((l) => l.qty > 0 && normalize(l.itemName) === key)
+        .filter((l) => l.qty > 0 && !importHidesLot(l) && normalize(l.itemName) === key)
         .sort((a, b) => (prefer ? (prefer(a) ? 0 : 1) - (prefer(b) ? 0 : 1) : 0) || a.ts - b.ts);
       for (const lot of candidates) {
         if (remaining <= 0) break;
@@ -2097,6 +2174,8 @@
       ts,
       stats: matchedStats,
     };
+    // Seed (if needed) BEFORE pushing, so a first-time seed can't count this sale twice.
+    bookItemSale(itemLedger(), record, 1);
     salesData.recent.push(record);
     // Keep only the most recent RECENT_SALES_MAX detail rows; the totals above
     // already carry everything older, so nothing lifetime is lost by trimming.
@@ -2112,8 +2191,44 @@
   }
 
   function clearSalesHistory() {
-    salesData = { totals: emptySalesTotals(), recent: [], daily: {} };
+    salesData = { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     Store.del(SALES_KEY);
+  }
+
+  // Player request (-KD, 2026-11-28): clear the running "Realized profit" + Recent
+  // Sales before each restock, but KEEP Profit by day and Profit by item. Those two
+  // are their own permanent ledgers (salesData.daily / salesData.items), so zeroing
+  // the totals and the recent list leaves them exactly as they were.
+  function clearRecentSales() {
+    const daily = salesData.daily || {};
+    const items = itemLedger();
+    // A hand-typed cost basis lives only on its `recent` row and is folded into the
+    // day/item views at render time. Those rows are about to go, so bake each one
+    // into its day and item bucket first, or that profit would vanish from both.
+    for (const r of (salesData.recent || [])) {
+      if (r.matchedQty > 0) continue;
+      const c = Number(r.manualCost);
+      if (!Number.isFinite(c)) continue;
+      const p = Number(r.proceeds) || 0;
+      const day = daily[dayKeyOf(r.ts)];
+      if (day) { day.profit += p - c; day.cost += c; }
+      const b = items[String(r.itemName || '').trim()];
+      if (b) { b.mQty += Number(r.qty) || 0; b.mProceeds += p; b.mCost += c; b.profit += p - c; }
+    }
+    salesData = {
+      totals: emptySalesTotals(),
+      recent: [],
+      daily,
+      items,
+    };
+    saveSales(salesData);
+  }
+
+  // Any clear/reset drops salesCount to 0, which would make an existing user look
+  // "new" to the first-run backfill and re-import history FLIPR already tracked.
+  function retireBackfill(why) {
+    const st = loadBackfillState();
+    if (!st.done) saveBackfillState({ done: true, at: Date.now(), skipped: why, attempts: Number(st.attempts) || 0 });
   }
 
   // ---------------------------------------------------------------------------
@@ -2374,6 +2489,9 @@
     .flipr-btn { background: #2f6fbf; color: #fff; border: 1px solid #1d477e; border-radius: 4px;
       height: 24px; padding: 0 10px; cursor: pointer; font: inherit; font-size: 11px; }
     .flipr-btn:hover { background: #3a80d6; }
+    .flipr-sortlink { background: none; border: 0; padding: 0 6px 0 0; color: var(--flipr-link, #7cc);
+      cursor: pointer; font: inherit; font-size: 11px; }
+    .flipr-sortlink.flipr-on { font-weight: bold; text-decoration: underline; }
     .flipr-btn.flipr-btn-danger { background: #5a2d2d; border-color: #3c1f1f; }
     .flipr-btn.flipr-btn-danger:hover { background: #6e3838; }
     .flipr-btn.flipr-btn-block { display: block; width: 100%; height: auto; padding: 7px; margin-top: 4px; }
@@ -2655,7 +2773,10 @@
       + '<p><b>No basis</b> = FLIPR never saw you buy it (loot, old stock). Tap that sale in Recent Sales to enter what it cost you and it counts here.</p>'],
     daily: ['Profit by day', '<p>Each day&#39;s profit or loss, newest first. &#x2605; = best day, &#x26A0; = worst.</p>'
       + '<p>Hover a day for its sale count and amount sold. Kept permanently from now on; older days aren&#39;t shown.</p>'],
-    disposals: ['Traded for Points / Used', '<p>Items you used or traded in instead of selling, so they stop sitting in Holdings as unsold. Move one here with <b>&#x21C4;</b> on its Holdings row; Museum set exchanges move automatically.</p>'
+    items: ['Profit by item', '<p>Your profit or loss on each item you have sold, counting only sales where FLIPR knows what you paid.</p>'
+      + '<p><b>Profit</b> = biggest earners first. <b>Return</b> = profit &divide; what you spent, so you can see which items pay best for the money they tie up. <b>Losses</b> = worst first.</p>'
+      + '<p>Kept permanently from now on. Sales from before this update only count if they were still in Recent Sales.</p>'],
+    disposals: ['Traded for Points / Used','<p>Items you used or traded in instead of selling, so they stop sitting in Holdings as unsold. Move one here with <b>&#x21C4;</b> on its Holdings row; Museum set exchanges move automatically.</p>'
       + '<p>Its cost is kept but not counted as a sale. Tap a row to note points received; <b>&#x2715;</b> puts it back in Holdings.</p>'],
     recent: ['Recent Sales', '<p>Your latest sales, newest first. Green = profit, red = loss.</p>'
       + '<p><b>no basis</b> = no recorded buy price - tap it to enter one. <b>&#x2715;</b> deletes a wrong sale and returns the items to Holdings (Undo on the popup).</p>'],
@@ -2755,6 +2876,12 @@
           <div id="flipr-daily-list"></div>
           <div class="flipr-hint">&#x2605; best day &middot; &#x26A0; worst. Hover a day for details.</div>
         </div>
+        <div class="flipr-section" id="flipr-items-section" style="display:none;">
+          <h4>Profit by item${q('items')}</h4>
+          <div id="flipr-items-sort" class="flipr-holding-meta"></div>
+          <div id="flipr-items-list"></div>
+          <div class="flipr-hint">Return = profit &divide; what you spent. Hover an item for details.</div>
+        </div>
         <div class="flipr-section" id="flipr-disposals-section" style="display:none;">
           <h4>Traded for Points / Used${q('disposals')}</h4>
           <div id="flipr-disposals-summary" class="flipr-holding-meta"></div>
@@ -2766,7 +2893,11 @@
           <div id="flipr-sales-list"></div>
         </div>
         <div class="flipr-section">
-          <button class="flipr-btn flipr-btn-danger flipr-btn-block" id="flipr-clear-sales-btn">Clear profit history</button>
+          <div style="display:flex;gap:6px;">
+            <button class="flipr-btn flipr-btn-danger" style="flex:1;" id="flipr-clear-recent-btn" title="Zero Realized Profit and empty Recent Sales. Profit by day and Profit by item are kept.">Clear sales, keep daily</button>
+            <button class="flipr-btn flipr-btn-danger" style="flex:1;" id="flipr-clear-sales-btn" title="Clear every profit record, including Profit by day and Profit by item.">Clear all profit</button>
+          </div>
+          <div class="flipr-hint">"Clear sales, keep daily" keeps Profit by day and Profit by item. Holdings are never touched.</div>
         </div>
       </div>
       <div id="flipr-tab-sets" style="display:none;">
@@ -3547,9 +3678,21 @@
     renderAll();
   });
 
-  function setLogStatus(text) {
+  // `link` (optional) = { href, text } appended after the message as a real link.
+  function setLogStatus(text, link) {
     const el = $('#flipr-log-status');
-    if (el) el.textContent = text;
+    if (!el) return;
+    el.textContent = text;
+    if (link && link.href) {
+      const a = document.createElement('a');
+      a.href = link.href;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = link.text || link.href;
+      a.style.color = 'var(--flipr-link, #4da3ff)';
+      el.appendChild(document.createTextNode(' '));
+      el.appendChild(a);
+    }
   }
 
   // Instant detection being off is easy to lose track of - it's a checkbox
@@ -3568,12 +3711,13 @@
     const hasKey = !!getApiKey();
     let syncLabel;
     // manual-scan mode: the API log is only checked on "Scan now", so say so.
-    if (settings.manualScan && hasKey) syncLabel = (settings.scanPageText ? 'instant' : 'instant detection OFF') + ' · API on "Scan now" only';
+    if (hasKey && apiKeyRejected) syncLabel = (apiKeyRejected === 16 ? 'API key can\'t read your log' : 'API key rejected') + ' - see Settings';
+    else if (settings.manualScan && hasKey) syncLabel = (settings.scanPageText ? 'instant' : 'instant detection OFF') + ' · API on "Scan now" only';
     else if (settings.scanPageText && hasKey) syncLabel = 'instant + API sync on';
     else if (settings.scanPageText) syncLabel = 'instant detection only';
     else if (hasKey) syncLabel = 'instant detection OFF \u00B7 API sync only';
     else syncLabel = 'instant detection OFF \u00B7 no API key - nothing will log';
-    el.classList.toggle('flipr-status-warn', !settings.scanPageText);
+    el.classList.toggle('flipr-status-warn', !settings.scanPageText || !!(hasKey && apiKeyRejected));
     el.textContent = itemCount
       ? `${itemCount} open purchase${itemCount === 1 ? '' : 's'} \u00B7 ${syncLabel}`
       : `Nothing tracked yet \u00B7 ${syncLabel}`;
@@ -3627,6 +3771,7 @@
         logState = { lastTimestamp: 0 }; // re-arm "first poll" so it starts watching from now
         saveLogState(logState);
         logPollFatalError = false; // a freshly-entered key re-arms the auto-poll if a previous key was rejected
+        apiKeyRejected = 0;
         renderApiKeySection();
         refreshStatusLine();
         setLogStatus('Checking...');
@@ -3753,6 +3898,7 @@
       // skipped) their title/category so a miss can be root-caused directly
       // from this export.
       lastPollDebug,
+      backfill: loadBackfillState(),
       // why the auto-poll might not be running.
       pollState: { manualScan: !!settings.manualScan, scanPageText: !!settings.scanPageText, timerStarted: logPollTimerStarted, inFlight: logPollInFlight, fatalKeyError: logPollFatalError, cloudOn: !!(CloudSync.enabled() && CloudSync.signedIn()) },
       itemCatalog: {
@@ -3822,6 +3968,9 @@
       // Permanent per-day profit ledger (YYYY-MM-DD -> {profit,proceeds,
       // cost,fee,count}). Small (one entry per active day) and verifies the daily view.
       salesDaily: salesData.daily || {},
+      // Permanent per-item ledger (name -> {qty,count,proceeds,fee,mQty,mProceeds,
+      // mCost,profit,firstTs,lastTs}). Verifies the Profit by item view.
+      salesItems: salesData.items || {},
       // The last 30 sale records in full. Needed to diagnose a wrong profit figure:
       // proceeds/matchedQty/matchedCost/profit together show whether the fault was the
       // proceeds read, the basis match, or the same sale being recorded twice.
@@ -4207,6 +4356,7 @@
       ? 'Clear all FLIPR purchase and sales history? This also deletes your cloud backup and clears your other synced devices. This cannot be undone.'
       : 'Clear all FLIPR purchase and sales history? This cannot be undone.';
     if (!confirm(msg)) return;
+    retireBackfill('reset');
     lots = [];
     Store.del(STORAGE_KEY); // loadLots() already defaults to [] when the key is absent, same end state as saving '[]'
     resetPointsStats();
@@ -4233,8 +4383,15 @@
   // the processed-log-id ledger, so already-counted sales are not re-imported by the
   // next poll's lookback - it just zeroes the profit numbers and the recent list.
   $('#flipr-clear-sales-btn').addEventListener('click', () => {
-    if (!confirm('Clear FLIPR profit history? Holdings and purchases are kept.')) return;
+    if (!confirm('Clear ALL FLIPR profit history, including Profit by day and Profit by item? Holdings and purchases are kept.')) return;
     clearSalesHistory();
+    retireBackfill('cleared');
+    renderAll();
+  });
+  $('#flipr-clear-recent-btn').addEventListener('click', () => {
+    if (!confirm('Clear Realized Profit and Recent Sales? Profit by day, Profit by item and your holdings are kept.')) return;
+    clearRecentSales();
+    retireBackfill('cleared');
     renderAll();
   });
 
@@ -4587,12 +4744,17 @@
     renderAbroad();
 
     const SETS = [{ name: 'Plushie Set' }, { name: 'Flower Set' }];
-    // Hidden until the catalog has loaded its members - no point showing empty sets.
+    // Until the item catalog (with item types) has loaded there are no set members to
+    // price - say why instead of leaving the whole tab blank.
+    section.style.display = '';
     if (!SETS.some((s) => catalogSetMembers(s.name).length > 0)) {
-      section.style.display = 'none';
+      listEl.innerHTML = '';
+      const note = document.createElement('div');
+      note.className = 'flipr-holding-meta';
+      note.textContent = 'Loads once FLIPR has the Torn item list. Add your API key in Settings, then reopen this tab.';
+      listEl.appendChild(note);
       return;
     }
-    section.style.display = '';
 
     const writePrice = () => {
       if (priceInput && document.activeElement !== priceInput) {
@@ -4692,6 +4854,123 @@
     }
   }
 
+  // Per-item profit/loss (asked for by Traskki): which items made or lost the most,
+  // and which pay best for the money they tie up (return = profit / spent). Reads the
+  // permanent `salesData.items` ledger and folds in manual cost bases from the
+  // still-present recent rows, the same display-only way renderDaily does. Only the
+  // known-cost portion counts; items never sold with a known cost are left out and
+  // counted in a footer line instead. Sort choice is per page view, not saved.
+  let itemSort = 'profit'; // 'profit' | 'roi' | 'worst'
+  function renderItems() {
+    const section = $('#flipr-items-section');
+    const listEl = $('#flipr-items-list');
+    const sortEl = $('#flipr-items-sort');
+    if (!section || !listEl || !sortEl) return;
+    const items = itemLedger();
+
+    const adj = {};
+    for (const r of (salesData.recent || [])) {
+      if (r.matchedQty > 0) continue;
+      const c = Number(r.manualCost);
+      if (!Number.isFinite(c)) continue;
+      const name = String(r.itemName || '').trim();
+      const a = adj[name] || (adj[name] = { profit: 0, cost: 0, proceeds: 0, qty: 0 });
+      const p = Number(r.proceeds) || 0;
+      a.profit += p - c;
+      a.cost += c;
+      a.proceeds += p;
+      a.qty += Number(r.qty) || 0;
+    }
+
+    const rows = [];
+    let noCost = 0, since = null;
+    for (const name of Object.keys(items)) {
+      const b = items[name];
+      const a = adj[name] || { profit: 0, cost: 0, proceeds: 0, qty: 0 };
+      if (Number.isFinite(b.firstTs) && b.firstTs > 0) since = since == null ? b.firstTs : Math.min(since, b.firstTs);
+      const knownQty = (Number(b.mQty) || 0) + a.qty;
+      if (!(knownQty > 0)) { noCost += 1; continue; }
+      const spent = (Number(b.mCost) || 0) + a.cost;
+      const profit = (Number(b.profit) || 0) + a.profit;
+      rows.push({
+        name,
+        profit,
+        spent,
+        sold: (Number(b.mProceeds) || 0) + a.proceeds,
+        knownQty,
+        qty: Number(b.qty) || 0,
+        count: Number(b.count) || 0,
+        fee: Number(b.fee) || 0,
+        roi: spent > 0 ? profit / spent : null,
+      });
+    }
+    if (!rows.length && !noCost) { section.style.display = 'none'; listEl.innerHTML = ''; sortEl.innerHTML = ''; return; }
+    section.style.display = '';
+
+    if (itemSort === 'roi') {
+      // Items with no spend (a 0 cost basis) have no meaningful return: sort them last.
+      rows.sort((x, y) => (x.roi == null) - (y.roi == null) || (y.roi || 0) - (x.roi || 0) || y.profit - x.profit);
+    } else if (itemSort === 'worst') {
+      rows.sort((x, y) => x.profit - y.profit);
+    } else {
+      rows.sort((x, y) => y.profit - x.profit);
+    }
+
+    sortEl.innerHTML = '';
+    sortEl.appendChild(document.createTextNode('Sort: '));
+    for (const [key, label] of [['profit', 'Profit'], ['roi', 'Return'], ['worst', 'Losses']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'flipr-sortlink' + (itemSort === key ? ' flipr-on' : '');
+      b.textContent = label;
+      b.addEventListener('click', () => { itemSort = key; renderItems(); });
+      sortEl.appendChild(b);
+    }
+
+    const pct = (r) => {
+      if (r == null) return '';
+      const v = r * 100;
+      return `${v >= 0 ? '+' : ''}${Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(1)}%`;
+    };
+    const DOT = String.fromCharCode(0xB7);
+    listEl.innerHTML = '';
+    const shown = rows.slice(0, ITEM_ROWS_SHOWN);
+    for (const r of shown) {
+      const row = document.createElement('div');
+      row.className = 'flipr-holding';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'flipr-holding-name';
+      nameSpan.textContent = r.name;
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'flipr-holding-meta';
+      metaSpan.style.color = r.profit >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
+      const ret = pct(r.roi);
+      metaSpan.textContent = `${r.profit >= 0 ? '+' : ''}${money(r.profit)}${ret ? ` ${DOT} ${ret}` : ''}`;
+      const parts = [
+        `${r.name}: ${r.profit >= 0 ? '+' : ''}${money(r.profit)}${ret ? ` (${ret} return)` : ''}`,
+        `Spent ${money(r.spent)}, sold for ${money(r.sold)} after tax (${r.knownQty.toLocaleString('en-US')} item(s))`,
+        `${r.count.toLocaleString('en-US')} sale(s)${r.fee > 0 ? `, ${money(r.fee)} tax paid` : ''}`,
+      ];
+      const untracked = r.qty - r.knownQty;
+      if (untracked > 0) parts.push(`${untracked.toLocaleString('en-US')} more sold with no recorded cost (not counted)`);
+      nameSpan.title = parts.join('\n');
+      metaSpan.title = nameSpan.title;
+      row.appendChild(nameSpan);
+      row.appendChild(metaSpan);
+      listEl.appendChild(row);
+    }
+    const foot = [];
+    if (rows.length > shown.length) foot.push(`+${rows.length - shown.length} more item(s)`);
+    if (noCost > 0) foot.push(`${noCost.toLocaleString('en-US')} item(s) sold only with no recorded cost, not shown`);
+    if (since) foot.push(`Counted from ${new Date(since).toLocaleDateString()}`);
+    for (const text of foot) {
+      const div = document.createElement('div');
+      div.className = 'flipr-holding-meta';
+      div.textContent = text;
+      listEl.appendChild(div);
+    }
+  }
+
   // Per-day profit/loss breakdown so a user can compare day to day.
   // Reads the permanent `salesData.daily` ledger (never trimmed), folds in manual
   // cost bases the same way the headline does (display-derived, from the still-present
@@ -4780,6 +5059,7 @@
     // before the no-sales return below.
     renderDisposals();
     renderDaily();
+    renderItems();
     const summaryEl = $('#flipr-profits-summary');
     const listEl = $('#flipr-sales-list');
     if (!summaryEl || !listEl) return;
@@ -4924,6 +5204,7 @@
   // work nobody sees. Switching tabs renders the newly shown one (see showFliprTab),
   // so what you look at is always current.
   function renderAll() {
+    if (importQuiet) return;
     const tab = settings.activeTab;
     if (tab === 'main') renderHoldings();
     else if (tab === 'profits') renderProfits();
@@ -4952,6 +5233,7 @@
   const TOAST_AUTO_DISMISS_MS = 5000;
 
   function showToast(text, onUndo) {
+    if (importQuiet) return;
     const toast = document.createElement('div');
     toast.className = 'flipr-toast';
     const msg = document.createElement('div');
@@ -5112,14 +5394,14 @@
       // Reconcile against the instant on-page scan: if the page already stored this
       // purchase, consume its dom ticket and skip; otherwise store, and leave an
       // api ticket so a later on-page sighting of the same purchase defers to us.
-      if (consumeTicket('dom', fingerprint)) {
+      if (!importCutoffMs && consumeTicket('dom', fingerprint)) {
         log('duplicate suppressed (API poll re-saw a purchase the page already stored)', fingerprint);
         // The DOM scan that stored it had no uid; the API does. Back-fill it so a
         // future sale can still match this copy exactly (see annotateLotUid).
         annotateLotUid(itemName, unitCost, uid);
         return;
       }
-      pushTicket('api', fingerprint);
+      if (!importCutoffMs) pushTicket('api', fingerprint);
     } else {
       // Instant on-page scan - the primary, instant writer. First collapse the
       // burst of repeat sightings one real purchase fires (React re-renders, echoes)
@@ -7209,6 +7491,7 @@ yasukuni sword|65|70|49|54
     const sorted = [...entries].sort((a, b) => a.timestamp - b.timestamp);
     for (const entry of sorted) {
       maxTimestamp = Math.max(maxTimestamp, entry.timestamp);
+      if (importCutoffMs) importEntryTsMs = (Number(entry.timestamp) || 0) * 1000;
 
       // Durable idempotency (the "once stored, never stored again" guarantee for
       // the API path): an entry id already turned into a lot is never processed
@@ -7391,12 +7674,136 @@ yasukuni sword|65|70|49|54
   // saved (see the Save handler in renderApiKeySection). Ported from BUSTR.
   let logPollFatalError = false;
 
+  // ---- First-run backfill (Traskki, 2026-11-18) --------------------------------
+  // A fresh install only looks back 15 min, so everything bought before install
+  // had no cost and its later sale showed no profit. Once, for a NEW user only (no
+  // sales recorded, nothing added by hand), page through the BACKFILL_DAYS before
+  // FLIPR's first record and replay those entries through the normal processLogEntries
+  // path, oldest first, so buys become lots and sales match against them.
+  // New users only because on-page (DOM) buys and API buys are not cross-deduped:
+  // the window ends 2 min before the earliest lot/disposal/points lot, so it can
+  // never overlap anything FLIPR already recorded.
+  function loadBackfillState() {
+    try {
+      const p = JSON.parse(Store.get(BACKFILL_KEY, '{}'));
+      return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+    } catch (e) { return {}; }
+  }
+  function saveBackfillState(st) {
+    try { Store.set(BACKFILL_KEY, JSON.stringify(st)); cloudTouch(); } catch (e) { log('saveBackfillState failed', e); }
+  }
+  const BACKFILL_TAB_ID = Math.random().toString(36).slice(2, 10);
+  function backfillEligible(st) {
+    if (st.done || (Number(st.attempts) || 0) >= 3) return false;
+    if ((Number(salesData && salesData.totals && salesData.totals.salesCount) || 0) > 0) return false;
+    if (loadProcessedLogIds().length > 0) return false;
+    if (lots.some((l) => l && l.source === 'manual-add')) return false;
+    return true;
+  }
+
+  async function runFirstRunBackfill(apiKey) {
+    let st = loadBackfillState();
+    if (!backfillEligible(st)) return;
+    // One tab at a time: every open Torn tab runs its own poll. Claim a lock; the
+    // claim is re-checked before replaying, so of two tabs that raced, only the last
+    // writer imports (the other sees a foreign lock and backs off).
+    if (st.lockId && st.lockId !== BACKFILL_TAB_ID && Number(st.lockUntil) > Date.now()) return;
+    st = Object.assign({}, st, { lockId: BACKFILL_TAB_ID, lockUntil: Date.now() + 5 * 60 * 1000 });
+    saveBackfillState(st);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const firstMs = [].concat(lots, disposals, pointsLots).reduce((m, r) => {
+      const t = Number(r && r.ts);
+      return t > 0 && t < m ? t : m;
+    }, Infinity);
+    const toSec = Number.isFinite(firstMs) ? Math.min(nowSec, Math.floor(firstMs / 1000) - 120) : nowSec;
+    const fromSec = toSec - BACKFILL_DAYS * 86400;
+    const all = [];
+    const seen = new Set();
+    let cursor = toSec;
+    let pages = 0;
+    let capped = false;
+    try {
+      for (;;) {
+        setLogStatus(`Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${pages + 1}`);
+        const data = await tornApiFetch(`https://api.torn.com/v2/user/log?key=${apiKey}&from=${fromSec}&to=${cursor}&limit=100`);
+        pages++;
+        const got = extractLogEntries(data);
+        let oldest = Infinity;
+        let added = 0;
+        for (const e of got) {
+          const k = String(e && e.id);
+          if (!seen.has(k)) { seen.add(k); all.push(e); added++; }
+          const t = Number(e && e.timestamp);
+          if (t < oldest) oldest = t;
+        }
+        // Done when the page wasn't full or reached the window start. `to` is
+        // inclusive, so the next page restarts AT the oldest second (ids dedupe the
+        // overlap); a page with nothing new means that second alone overflows a
+        // page, so step past it.
+        if (got.length < 100 || !(oldest > fromSec)) break;
+        if (pages >= BACKFILL_MAX_PAGES) { capped = true; break; }
+        cursor = added > 0 && oldest < cursor ? oldest : Math.min(cursor, oldest) - 1;
+        await new Promise((r) => setTimeout(r, BACKFILL_PAGE_GAP_MS));
+      }
+    } catch (e) {
+      const unlocked = Object.assign({}, st, { lockId: null, lockUntil: 0 });
+      if (e && (e.tornCode === 2 || e.tornCode === 16)) { saveBackfillState(unlocked); throw e; } // pollLog's key handling
+      st = Object.assign(unlocked, { attempts: (Number(st.attempts) || 0) + 1, lastError: String(e && e.message).slice(0, 120) });
+      saveBackfillState(st);
+      Diag.error('backfill', e);
+      return;
+    }
+    // Another tab may have finished it, or taken the lock, while this one was paging.
+    const latest = loadBackfillState();
+    if (latest.done || latest.lockId !== BACKFILL_TAB_ID) return;
+
+    processedLogIds = loadProcessedLogIds();
+    processedLogIdSet = new Set(processedLogIds);
+    const idsBefore = processedLogIds.slice();
+    const before = new Set(idsBefore);
+    const prevLogState = Object.assign({}, logState);
+    const salesBefore = Number(salesData.totals.salesCount) || 0;
+    importQuiet = true;
+    importCutoffMs = toSec * 1000;
+    try {
+      processLogEntries(all);
+    } finally {
+      importQuiet = false;
+      importCutoffMs = 0;
+      importEntryTsMs = 0;
+    }
+    // Old entries must not move the live watermark (it would widen the next poll).
+    logState = prevLogState;
+    saveLogState(logState);
+    // Put the imported ids FIRST in the FIFO ledger so they are evicted before any
+    // live id (they can never be re-fetched: the live poll only looks forward).
+    const fresh = processedLogIds.filter((id) => !before.has(id));
+    let ledger = fresh.concat(idsBefore);
+    if (ledger.length > PROCESSED_LOG_IDS_MAX) ledger = ledger.slice(ledger.length - PROCESSED_LOG_IDS_MAX);
+    processedLogIds = ledger;
+    processedLogIdSet = new Set(ledger);
+    saveProcessedLogIds(ledger);
+    const sales = (Number(salesData.totals.salesCount) || 0) - salesBefore;
+    st = { done: true, at: Date.now(), from: fromSec, to: toSec, pages, capped, fetched: all.length,
+      imported: fresh.length, sales, attempts: Number(st.attempts) || 0 };
+    saveBackfillState(st);
+    log('first-run backfill done', st);
+    renderAll();
+    if (fresh.length) {
+      showToast(`FLIPR imported ${fresh.length} buy/sell entries from the ${BACKFILL_DAYS} days before you installed it` +
+        (capped ? ' (busy week: only the newest part fit).' : '.'));
+    }
+  }
+
   async function pollLog() {
     const apiKey = getApiKey();
     if (!apiKey || logPollInFlight || logPollFatalError || document.hidden) return;
     logPollInFlight = true;
     try {
       await ensureItemCatalog(apiKey);
+      // First run only: import the week before install BEFORE the live window, so
+      // sales the live poll sees can match stock bought before FLIPR was installed.
+      await runFirstRunBackfill(apiKey);
       // Rolling lookback, NOT a watermark (see LOG_POLL_LOOKBACK_SECONDS for why a
       // watermark silently loses late-published purchase entries). Re-fetching the
       // same window every poll is safe: purchase entries already stored are skipped
@@ -7428,8 +7835,21 @@ yasukuni sword|65|70|49|54
       // instead of hammering the API with a key it will keep rejecting. Any
       // other error (network/HTTP/timeout) is left transient: the next tick
       // retries normally.
-      if (e && (e.tornCode === 2 || e.tornCode === 16)) {
+      if (e && e.tornCode === 16) {
+        // The key is real but can't read the log (a Limited/Public key). Re-entering
+        // the same key won't help, so point straight at the pre-filled key builder.
+        // Reported: a player with a Limited key had to ask in chat what to do.
         logPollFatalError = true;
+        apiKeyRejected = 16;
+        refreshStatusLine();
+        setLogStatus(
+          'This key can\'t read your buy/sell log (Limited and Public keys can\'t). Auto-check paused. Make a key FLIPR can use, then paste it in Settings:',
+          { href: CUSTOM_KEY_URL, text: 'Make a FLIPR key' }
+        );
+      } else if (e && e.tornCode === 2) {
+        logPollFatalError = true;
+        apiKeyRejected = 2;
+        refreshStatusLine();
         setLogStatus(`API key rejected (${e.message}). Auto-check paused - re-enter your key in Settings.`);
       } else {
         setLogStatus(`Error: ${e.message}`);
