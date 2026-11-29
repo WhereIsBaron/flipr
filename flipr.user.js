@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.51.0
+// @version      2.51.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -62,7 +62,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.51.0';
+  const SCRIPT_VERSION = '2.51.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -135,7 +135,7 @@
   // Settings fields that belong to ONE device and are never adopted from
   // another device's cloud copy (see cloudApplySnapshot). manualScan is the one that
   // mattered: the PDA default (on) leaking to desktop switched desktop's API poll off.
-  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab'];
+  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab', 'profitsOrder'];
 
   // Torn's Custom Key Builder, pre-filled for FLIPR. The three selections below are
   // genuinely all this script calls:
@@ -441,10 +441,22 @@
         // the set's point reward by. Entered by hand (there's no reliable no-key points
         // market feed); 0 until set. See renderSetProfit.
         pointsSellPrice: Number.isFinite(Number(parsed.pointsSellPrice)) ? Math.max(0, Number(parsed.pointsSellPrice)) : 0,
+        // Order of the Profits tab sections, moved with the arrows on each header.
+        profitsOrder: readProfitsOrder(parsed.profitsOrder),
       };
     } catch (e) {
-      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, tradeProbe: false, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0 };
+      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, tradeProbe: false, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, profitsOrder: readProfitsOrder(null) };
     }
+  }
+
+  // Profits tab sections the user can reorder (player request, BimboLeGino). A function,
+  // not a const, because loadSettings runs during init before a const here would exist.
+  function profitsSectionKeys() { return ['realized', 'daily', 'items', 'disposals', 'recent']; }
+  function readProfitsOrder(v) {
+    const keys = profitsSectionKeys();
+    const out = Array.isArray(v) ? v.filter((k, i) => keys.includes(k) && v.indexOf(k) === i) : [];
+    for (const k of keys) if (!out.includes(k)) out.push(k); // new sections appear in default spot order
+    return out;
   }
 
   function saveSettings(settings) {
@@ -1428,14 +1440,27 @@
   // different statsKey) is its own row and is left untouched. Reuses the
   // exact same "itemName + statsKey" key getHoldings()/getDisplayEntries()
   // group by, so this always matches whatever row was actually clicked.
+  // Returns copies of the lots it removed, so the row's X can offer an Undo
+  // (player request, UNCCH: the X is small and easy to hit by accident).
   function clearEntry(id) {
+    let removed;
     if (String(id).startsWith(LUMP_ID_PREFIX)) {
       const key = id.slice(LUMP_ID_PREFIX.length);
+      removed = lots.filter((l) => lumpKeyOf(l) === key);
       lots = lots.filter((l) => lumpKeyOf(l) !== key);
       saveLots(lots);
     } else {
+      removed = lots.filter((l) => l.id === id);
       removeLot(id);
     }
+    return removed.map((l) => JSON.parse(JSON.stringify(l)));
+  }
+  // Puts lots removed by clearEntry back exactly as they were (skips any id that
+  // somehow already exists again, so a double Undo can't duplicate stock).
+  function restoreLots(removed) {
+    const have = new Set(lots.map((l) => l.id));
+    for (const l of removed || []) if (!have.has(l.id)) lots.push(l);
+    saveLots(lots);
   }
 
   // Move an item out of Holdings as a non-market exit (traded in for
@@ -2491,6 +2516,10 @@
     .flipr-btn:hover { background: #3a80d6; }
     .flipr-sortlink { background: none; border: 0; padding: 0 6px 0 0; color: var(--flipr-link, #7cc);
       cursor: pointer; font: inherit; font-size: 11px; }
+    .flipr-moves { margin-left: auto; display: inline-flex; gap: 2px; }
+    .flipr-move { background: none; border: 0; padding: 0 4px; color: inherit; opacity: 0.6; cursor: pointer;
+      font: inherit; font-size: 11px; line-height: 1; text-shadow: none; }
+    .flipr-move:hover { opacity: 1; }
     .flipr-sortlink.flipr-on { font-weight: bold; text-decoration: underline; }
     .flipr-btn.flipr-btn-danger { background: #5a2d2d; border-color: #3c1f1f; }
     .flipr-btn.flipr-btn-danger:hover { background: #6e3838; }
@@ -2866,34 +2895,34 @@
         </div>
       </div>
       <div id="flipr-tab-profits" style="display:none;">
-        <div class="flipr-section">
+        <div class="flipr-section" id="flipr-realized-section" data-profits-key="realized">
           <h4>Realized Profit${q('realized')}</h4>
           <div id="flipr-profits-summary"></div>
           <div class="flipr-hint">Sales minus what you paid. Needs your API key.</div>
         </div>
-        <div class="flipr-section" id="flipr-daily-section" style="display:none;">
+        <div class="flipr-section" id="flipr-daily-section" data-profits-key="daily" style="display:none;">
           <h4>Profit by day${q('daily')}</h4>
           <div id="flipr-daily-list"></div>
           <div class="flipr-hint">&#x2605; best day &middot; &#x26A0; worst. Hover a day for details.</div>
         </div>
-        <div class="flipr-section" id="flipr-items-section" style="display:none;">
+        <div class="flipr-section" id="flipr-items-section" data-profits-key="items" style="display:none;">
           <h4>Profit by item${q('items')}</h4>
           <div id="flipr-items-sort" class="flipr-holding-meta"></div>
           <div id="flipr-items-list"></div>
           <div class="flipr-hint">Return = profit &divide; what you spent. Hover an item for details.</div>
         </div>
-        <div class="flipr-section" id="flipr-disposals-section" style="display:none;">
+        <div class="flipr-section" id="flipr-disposals-section" data-profits-key="disposals" style="display:none;">
           <h4>Traded for Points / Used${q('disposals')}</h4>
           <div id="flipr-disposals-summary" class="flipr-holding-meta"></div>
           <div id="flipr-disposals-list"></div>
           <div class="flipr-hint">Used or traded in, not sold. Tap a row to add points.</div>
         </div>
-        <div class="flipr-section">
+        <div class="flipr-section" id="flipr-recent-section" data-profits-key="recent">
           <h4>Recent Sales${q('recent')}</h4>
           <div id="flipr-sales-list"></div>
         </div>
         <div class="flipr-section">
-          <div style="display:flex;gap:6px;">
+          <div style="display:flex;gap:6px;" id="flipr-clear-row">
             <button class="flipr-btn flipr-btn-danger" style="flex:1;" id="flipr-clear-recent-btn" title="Zero Realized Profit and empty Recent Sales. Profit by day and Profit by item are kept.">Clear sales, keep daily</button>
             <button class="flipr-btn flipr-btn-danger" style="flex:1;" id="flipr-clear-sales-btn" title="Clear every profit record, including Profit by day and Profit by item.">Clear all profit</button>
           </div>
@@ -4140,8 +4169,15 @@
         delBtn.textContent = '\u2715';
         delBtn.title = entry.isLump ? 'Clear all purchases of this item (e.g. once sold)' : 'Clear this purchase (e.g. once sold)';
         delBtn.addEventListener('click', () => {
-          clearEntry(entry.id);
+          const removed = clearEntry(entry.id);
           renderAll();
+          if (removed.length) {
+            const n = removed.reduce((a, l) => a + (Number(l.qty) || 0), 0);
+            showToast(`Removed ${n.toLocaleString('en-US')} ${entry.itemName} from Holdings.`, () => {
+              restoreLots(removed);
+              renderAll();
+            });
+          }
         });
 
         row.appendChild(nameSpan);
@@ -4388,6 +4424,54 @@
     retireBackfill('cleared');
     renderAll();
   });
+  // Profits tab section order: ▲▼ on each header, saved per device.
+  function applyProfitsOrder() {
+    const tab = $('#flipr-tab-profits');
+    const clearRow = $('#flipr-clear-row');
+    const tail = clearRow && clearRow.closest('.flipr-section');
+    if (!tab || !tail) return;
+    for (const k of readProfitsOrder(settings.profitsOrder)) {
+      const sec = tab.querySelector(`[data-profits-key="${k}"]`);
+      if (sec) tab.insertBefore(sec, tail);
+    }
+  }
+  function moveProfitsSection(key, dir) {
+    // Step past hidden (empty) sections so one tap always visibly moves it.
+    const order = readProfitsOrder(settings.profitsOrder);
+    const shown = (k) => {
+      const el = document.querySelector(`#flipr-tab-profits [data-profits-key="${k}"]`);
+      return !!el && el.style.display !== 'none';
+    };
+    let i = order.indexOf(key);
+    let j = i + dir;
+    while (j >= 0 && j < order.length && !shown(order[j])) j += dir;
+    if (i < 0 || j < 0 || j >= order.length) return;
+    order.splice(i, 1);
+    order.splice(j, 0, key);
+    settings.profitsOrder = order;
+    saveSettings(settings);
+    applyProfitsOrder();
+  }
+  for (const sec of document.querySelectorAll('#flipr-tab-profits [data-profits-key]')) {
+    const h4 = sec.querySelector('h4');
+    if (!h4) continue;
+    const key = sec.getAttribute('data-profits-key');
+    const wrap = document.createElement('span');
+    wrap.className = 'flipr-moves';
+    for (const [dir, glyph, label] of [[-1, '\u25B2', 'Move this section up'], [1, '\u25BC', 'Move this section down']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'flipr-move';
+      b.textContent = glyph;
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      b.addEventListener('click', (ev) => { ev.stopPropagation(); moveProfitsSection(key, dir); });
+      wrap.appendChild(b);
+    }
+    h4.appendChild(wrap);
+  }
+  applyProfitsOrder();
+
   $('#flipr-clear-recent-btn').addEventListener('click', () => {
     if (!confirm('Clear Realized Profit and Recent Sales? Profit by day, Profit by item and your holdings are kept.')) return;
     clearRecentSales();
