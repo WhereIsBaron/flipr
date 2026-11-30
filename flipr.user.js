@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.52.0
+// @version      2.52.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -20,6 +20,7 @@
 // @connect      identitytoolkit.googleapis.com
 // @connect      securetoken.googleapis.com
 // @connect      firestore.googleapis.com
+// @antifeature  tracking Opt-in Cloud sync (off by default) backs up your own FLIPR data to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
 // @license      MIT
 // ==/UserScript==
 
@@ -41,7 +42,9 @@
 // user's OWN tracked data (holdings, sales, points, dedup ledgers, settings)
 // to a private per-account document in the maintainer's Firebase, so their
 // desktop and the Torn PDA stay in sync. It is still never a game action, and
-// it is not sent to Torn. The user's API key is NEVER uploaded. Access is
+// it is not sent to Torn. The user's API key is NEVER stored off-device: it
+// goes once to the bustr-auth sign-in function (which verifies it with Torn
+// and discards it) and the UI must keep saying so (API ToS). Access is
 // scoped to the user's own verified Torn id (server-mints a token for only
 // their own row), and the whole document is deleted when sync is turned off.
 // Nothing uploads until the user opts in. Keep it that way.
@@ -62,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.52.0';
+  const SCRIPT_VERSION = '2.52.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2830,9 +2833,9 @@
     dock: ['Dock button', '<p><b>Off</b> (default): a floating button you drag anywhere.</p>'
       + '<p><b>On</b>: a fixed <b>F</b> sits next to Notes/People in Torn&#39;s bottom bar - easier on the PDA. The panel works the same either way.</p>'],
     apikey: ['API key', '<p>Needed to read your buy/sell log. <b>Make a FLIPR-only key</b> opens Torn with just three boxes ticked: user &gt; basic (your player id), user &gt; log (your buys and sells), torn &gt; items (item names).</p>'
-      + '<p>That key can&#39;t see your money, messages or faction. If the boxes aren&#39;t ticked, tick them by hand. The key is only ever sent to Torn&#39;s API.</p>'],
+      + '<p>That key can&#39;t see your money, messages or faction. If the boxes aren&#39;t ticked, tick them by hand. The key is only ever sent to Torn&#39;s API, except once when you turn on Cloud sync (see Cloud sync).</p>'],
     cloud: ['Cloud sync', '<p>Optional. Backs up your FLIPR data (holdings, sales, points, settings) to a private copy tied to your Torn ID, so desktop and the Torn PDA stay in sync.</p>'
-      + '<p>Your API key is NEVER uploaded. Scan mode stays per device. Turning this off deletes the backup.</p>'],
+      + '<p>The backup is kept in the script maintainer&#39;s database. Your API key is never stored there: when you turn sync on, it is sent once to FLIPR&#39;s sign-in server, which checks it with Torn to confirm your Torn ID and then discards it. Scan mode stays per device. Turning this off deletes the backup.</p>'],
     debug: ['Debug export', '<p>Copies your settings, holdings and log-sync state so the script maintainer can debug a problem. Your API key is never included.</p>'],
   };
   const q = (key) => `<span class="flipr-q" data-help="${key}" title="What is this?">?</span>`;
@@ -3033,7 +3036,7 @@
               Sync my FLIPR data across devices
             </label>
           </div>
-          <div class="flipr-hint">Optional backup that keeps desktop and PDA in step. Your API key is never uploaded.</div>
+          <div class="flipr-hint">Optional backup that keeps desktop and PDA in step. Your API key is never stored - it is sent once to confirm your Torn ID.</div>
           <div id="flipr-cloud-status" class="flipr-holding-meta"></div>
           <button class="flipr-btn flipr-btn-danger" id="flipr-cloud-delete" style="display:none;">Delete my cloud data</button>
         </div>
@@ -3874,7 +3877,9 @@
           + 'FLIPR will back up your tracked data (holdings, sales, points, settings) '
           + 'to a private copy tied to your Torn ID, so your desktop and the Torn PDA '
           + 'stay in sync automatically.\n\n'
-          + 'Your API key is never uploaded. The backup is deleted when you turn sync off.'
+          + 'To confirm your Torn ID, your API key is sent once to the FLIPR sign-in server, '
+          + 'which checks it with Torn and discards it - it is never stored. '
+          + 'The backup is deleted when you turn sync off.'
         );
         if (!ok) { cb.checked = false; return; }
         if (statusEl) statusEl.textContent = 'Connecting...';
