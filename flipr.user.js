@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.51.1
+// @version      2.52.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -62,7 +62,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.51.1';
+  const SCRIPT_VERSION = '2.52.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -4095,6 +4095,18 @@
       empty.textContent = 'Nothing logged yet.';
       container.appendChild(empty);
     } else {
+      // Money tied up in everything still held (player request): the sum of what was
+      // paid for every remaining unit - a quick overinvestment sanity check.
+      const heldQty = entries.reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      const heldCost = entries.reduce((a, e) => a + (Number(e.qty) || 0) * (Number(e.unitCost) || 0), 0);
+      const totalDiv = document.createElement('div');
+      totalDiv.className = 'flipr-holding-meta';
+      totalDiv.style.fontWeight = 'bold';
+      totalDiv.style.marginBottom = '4px';
+      totalDiv.textContent = `${money(heldCost)} invested in ${heldQty.toLocaleString('en-US')} held item(s)`;
+      totalDiv.title = 'Total you paid for everything still in Holdings (points are on the Points tab)';
+      container.appendChild(totalDiv);
+
       for (const entry of entries) {
         const row = document.createElement('div');
         row.className = 'flipr-holding';
@@ -5211,6 +5223,15 @@
     const lines = [
       `${money(knownProceeds)} sold with known cost across ${knownQty.toLocaleString('en-US')} item(s)`,
     ];
+    // Overall profit % on the known-cost sales (player request). Cost = flip-matched
+    // cost + hand-entered bases; proceeds are net of tax, so this is the real margin.
+    const knownCost = (Number(t.matchedCost) || 0) + (manualProceeds - manualProfit);
+    if (knownCost > 0 && knownProceeds > 0) {
+      const onCost = (shownRealized / knownCost) * 100;
+      const ofSale = (shownRealized / knownProceeds) * 100;
+      const pct = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`;
+      lines.push(`${pct(onCost)} return on cost (${pct(ofSale)} margin of sale price)`);
+    }
     if (noCostQty > 0) {
       lines.push(`${money(noCostProceeds)} from ${noCostQty.toLocaleString('en-US')} item(s) with no recorded cost`);
     }
