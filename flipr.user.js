@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.52.2
+// @version      2.52.3
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.52.1';
+  const SCRIPT_VERSION = '2.52.3';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -5665,7 +5665,10 @@
   // A single shop item reads "You bought a Dahlia for a total of $300" (no "Nx"),
   // so "a"/"an" is accepted in place of the count; group 1 is then empty and the
   // caller treats it as qty 1. Multi-buys still read "You bought 28x Dahlia ...".
-  const PURCHASE_CONFIRMATION_SHOP_RE = /you bought\s+(?:([\d,]+)\s*x|an?)\s+(.+?)\s+for a total of\s*\$\s*(\d{1,3}(?:,\d{3})*)(?![\d,])/i;
+  // Plural-name items read "You bought some Zip Ties for a total of $20" (live, Mexico 2026-12-01),
+  // so "some" = qty 1 too. The name is capped at 80 chars and can't cross " from " or another
+  // "you bought", so a market "You bought some X from Y..." line can't run on into it.
+  const PURCHASE_CONFIRMATION_SHOP_RE = /you bought\s+(?:([\d,]+)\s*x|an?|some)\s+((?:(?!\s+from\s|you bought).){1,80}?)\s+for a total of\s*\$\s*(\d{1,3}(?:,\d{3})*)(?![\d,])/i;
   // A single mutation can touch a whole row/section containing far more
   // text than just the confirmation sentence (e.g. a bazaar grid row update
   // that also carries neighboring items' names/prices/stock counts in the
