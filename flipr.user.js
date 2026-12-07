@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.52.3
+// @version      2.53.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.52.3';
+  const SCRIPT_VERSION = '2.53.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -454,7 +454,7 @@
 
   // Profits tab sections the user can reorder (player request, BimboLeGino). A function,
   // not a const, because loadSettings runs during init before a const here would exist.
-  function profitsSectionKeys() { return ['realized', 'daily', 'items', 'disposals', 'recent']; }
+  function profitsSectionKeys() { return ['realized', 'unrealized', 'daily', 'items', 'disposals', 'recent']; }
   function readProfitsOrder(v) {
     const keys = profitsSectionKeys();
     const out = Array.isArray(v) ? v.filter((k, i) => keys.includes(k) && v.indexOf(k) === i) : [];
@@ -2803,6 +2803,8 @@
       + '<p>Tax: Bazaar 0%, Item Market 5%, Anonymous 15%.</p>'],
     realized: ['Realized profit', '<p>Logged automatically when your listing sells (needs your API key). Profit = what you got after tax, minus what you paid.</p>'
       + '<p><b>No basis</b> = FLIPR never saw you buy it (loot, old stock). Tap that sale in Recent Sales to enter what it cost you and it counts here.</p>'],
+    unrealized: ['Unrealized profit', '<p>Paper profit on what is still in Holdings: Torn&#39;s market value minus what you paid.</p>'
+      + '<p>An estimate. Market value is refreshed once a day and is before any selling tax. Weapons and armour are left out because market value ignores their rolls.</p>'],
     daily: ['Profit by day', '<p>Each day&#39;s profit or loss, newest first. &#x2605; = best day, &#x26A0; = worst.</p>'
       + '<p>Hover a day for its sale count and amount sold. Kept permanently from now on; older days aren&#39;t shown.</p>'],
     items: ['Profit by item', '<p>Your profit or loss on each item you have sold, counting only sales where FLIPR knows what you paid.</p>'
@@ -2902,6 +2904,12 @@
           <h4>Realized Profit${q('realized')}</h4>
           <div id="flipr-profits-summary"></div>
           <div class="flipr-hint">Sales minus what you paid. Needs your API key.</div>
+        </div>
+        <div class="flipr-section" id="flipr-unrealized-section" data-profits-key="unrealized" style="display:none;">
+          <h4>Unrealized Profit${q('unrealized')}</h4>
+          <div id="flipr-unrealized-summary"></div>
+          <div id="flipr-unrealized-list"></div>
+          <div class="flipr-hint">Holdings at Torn market value minus your cost. Estimate, before selling tax, refreshed daily.</div>
         </div>
         <div class="flipr-section" id="flipr-daily-section" data-profits-key="daily" style="display:none;">
           <h4>Profit by day${q('daily')}</h4>
@@ -4524,6 +4532,85 @@
   // capped list of recent sales. Reads salesData only - never recomputes from lots,
   // since each sale's profit was frozen at detection time (see recordSale).
   // Off-market disposals list on the Profits tab. Hidden when empty.
+  // Paper profit on what is still in Holdings: Torn's catalog market value minus cost.
+  // Display-only - never written to salesData.totals or lots.
+  // shortcut: catalog market_value is up to 24h old and ignores weapon/armour rolls, so
+  // rolled items are skipped; switch to live listings if a per-copy price is ever needed.
+  function computeUnrealized(holdings, catalog) {
+    const mvByName = new Map();
+    const meta = catalog.meta || {};
+    for (const [id, nm] of Object.entries(catalog.names || {})) {
+      const m = meta[id] || {};
+      const mv = Number(m.mv) || 0;
+      // Weapons/armour by catalog type too: a lot logged without stats is still a rolled item.
+      if (mv > 0 && !/^(melee|primary|secondary|defensive|armor)$/i.test(m.type || '')) mvByName.set(normalize(nm), mv);
+    }
+    const rows = [];
+    const skipped = [];
+    let cost = 0, value = 0;
+    for (const h of holdings) {
+      const mv = h.stats ? 0 : (mvByName.get(normalize(h.itemName)) || 0);
+      // Unpriced is "not estimated", never $0 - a $0 value would show as a fake loss.
+      if (!(mv > 0)) { skipped.push(h.itemName); continue; }
+      const v = mv * h.qty;
+      rows.push({ itemName: h.itemName, qty: h.qty, cost: h.totalCost, value: v, profit: v - h.totalCost });
+      cost += h.totalCost;
+      value += v;
+    }
+    rows.sort((a, b) => b.profit - a.profit);
+    return { rows, skipped, cost, value, profit: value - cost, priced: Object.keys(meta).length > 0 };
+  }
+
+  function renderUnrealized() {
+    const section = $('#flipr-unrealized-section');
+    const summaryEl = $('#flipr-unrealized-summary');
+    const listEl = $('#flipr-unrealized-list');
+    if (!section || !summaryEl || !listEl) return;
+    summaryEl.innerHTML = '';
+    listEl.innerHTML = '';
+    const u = computeUnrealized(getHoldings(), itemCatalog);
+    if (!u.rows.length && !u.skipped.length) { section.style.display = 'none'; return; }
+    section.style.display = '';
+    const addMeta = (text, title) => {
+      const div = document.createElement('div');
+      div.className = 'flipr-holding-meta';
+      div.textContent = text;
+      if (title) div.title = title;
+      summaryEl.appendChild(div);
+    };
+    if (!u.priced) {
+      addMeta('Needs your API key to load Torn market values.');
+      return;
+    }
+    const addRow = (parent, name, profit, title) => {
+      const row = document.createElement('div');
+      row.className = 'flipr-holding';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'flipr-holding-name';
+      nameSpan.textContent = name;
+      if (title) nameSpan.title = title;
+      const val = document.createElement('span');
+      val.className = 'flipr-holding-meta';
+      val.style.color = profit >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
+      val.textContent = `${profit >= 0 ? '+' : ''}${money(profit)}`;
+      row.appendChild(nameSpan);
+      row.appendChild(val);
+      parent.appendChild(row);
+    };
+    if (u.rows.length) {
+      addRow(summaryEl, 'Unrealized profit', u.profit);
+      addMeta(`${money(u.value)} market value vs ${money(u.cost)} cost across ${u.rows.length} holding(s)`);
+    }
+    if (u.skipped.length) {
+      addMeta(`${u.skipped.length} holding(s) not estimated`,
+        `No usable market value (weapons/armour, or Torn lists none): ${u.skipped.join(', ')}`);
+    }
+    for (const r of u.rows) {
+      addRow(listEl, `${r.itemName} ×${r.qty.toLocaleString('en-US')}`, r.profit,
+        `${r.itemName}: ${money(r.value)} market value vs ${money(r.cost)} cost`);
+    }
+  }
+
   function renderDisposals() {
     const section = $('#flipr-disposals-section');
     const summaryEl = $('#flipr-disposals-summary');
@@ -5158,6 +5245,7 @@
     // Off-market disposals and the set-exchange tool render independently of sales
     // history (you can hold/consume items without ever logging a sale), so these run
     // before the no-sales return below.
+    renderUnrealized();
     renderDisposals();
     renderDaily();
     renderItems();
@@ -7491,7 +7579,9 @@ yasukuni sword|65|70|49|54
     // out the 24h age window.
     if (Date.now() - itemCatalog.fetchedAt < ITEM_CATALOG_MAX_AGE_MS
         && Object.keys(itemCatalog.names).length
-        && Object.keys(itemCatalog.meta || {}).length) {
+        && Object.keys(itemCatalog.meta || {}).length
+        // ...and when it predates market value (Unrealized Profit needs it).
+        && Object.values(itemCatalog.meta).some((m) => m && 'mv' in m)) {
       return itemCatalog;
     }
     const data = await tornApiFetch(`https://api.torn.com/torn/?selections=items&key=${apiKey}`);
@@ -7501,7 +7591,8 @@ yasukuni sword|65|70|49|54
     // (abroad) price for collectibles like plushies/flowers - exactly the "bought abroad"
     // basis the Set-exchange tool falls back to. 0 means Torn lists no buy price.
     const addMeta = (id, it) => {
-      meta[id] = { type: typeof it.type === 'string' ? it.type : '', buy: Number(it.buy_price) || 0 };
+      meta[id] = { type: typeof it.type === 'string' ? it.type : '', buy: Number(it.buy_price) || 0,
+        mv: Number(it.market_value) || 0 };
     };
     if (data.items && typeof data.items === 'object') {
       if (Array.isArray(data.items)) {
