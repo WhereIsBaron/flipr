@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.0
+// @version      2.54.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -49,7 +49,7 @@
 // their own row), and the whole document is deleted when sync is turned off.
 // Nothing uploads until the user opts in. Keep it that way.
 // ---------------------------------------------------------------------------
-// See CHANGELOG_FORUM.html (public) / CHANGELOG_PRIVATE.md (private) for version history.
+// See the FLIPR forum post changelog for version history.
 //
 // The listing-page price-field detection is still a best-effort DOM
 // heuristic (Torn's sell form wasn't available live while writing this).
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.0';
+  const SCRIPT_VERSION = '2.54.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2598,9 +2598,9 @@
 
   const style = document.createElement('style');
   style.textContent = `
-    /* PRIVATE BUILD: retheme to match the Bazaar Prices panel (dark #1c1c1c,
+    /* Default look (2.54+): dark #1c1c1c,
        teal #7cc accent, grey buttons, 6px radius, system font). Structure and
-       class names are unchanged from public FLIPR - only the palette differs. */
+       class names match the classic look - only the palette differs. */
     /* 300 -> 380. A Holdings row now carries name, quantity, unit price, mug credit and
        a whole-lot profit figure; at 300px that could not fit without ellipsis eating
        something that mattered. */
@@ -3020,7 +3020,7 @@
     #flipr-tax-popover .flipr-tax-close:hover { color: #ccc; }
 
 
-    /* ================= THEME: Torn Native (private palette) ================= */
+    /* ================= THEME: Torn Native (teal palette) ================= */
     :root { --flipr-pos: #8fc63f; --flipr-neg: #e5534b; --flipr-link: #74c0fc; }
     #flipr-panel { background: #2e2e2e; color: #ccc; border: 1px solid #161616; border-radius: 5px;
       font-family: Arial, Helvetica, sans-serif; font-variant-numeric: tabular-nums;
@@ -3095,7 +3095,7 @@
     .flipr-body::-webkit-scrollbar, #flipr-holdings::-webkit-scrollbar, #flipr-help::-webkit-scrollbar { width: 8px; }
     .flipr-body::-webkit-scrollbar-thumb, #flipr-holdings::-webkit-scrollbar-thumb, #flipr-help::-webkit-scrollbar-thumb {
       background: #4c4c4c; border-radius: 4px; border: 2px solid #2e2e2e; }
-    /* ---- palette: FLIPR private (teal) ---- */
+    /* ---- palette: teal ---- */
     :root { --flipr-pos: #6c6; --flipr-neg: #e5534b; --flipr-link: #7cc; }
     #flipr-panel { background: #1c1c1c; color: #eee; border-color: #3a3a3a;
       box-shadow: inset 0 0 0 1px rgba(255,255,255,0.03), 0 6px 20px rgba(0,0,0,0.6); }
@@ -3626,7 +3626,7 @@
 
   // The window and the collapsed button share ONE saved position, so the panel opens
   // exactly where you left the button rather than jumping to some other remembered
-  // spot. Ported from the private build, where this has been in use for a while.
+  // spot.
   //
   // These were SEPARATE until now, and for a real reason: reported on Firefox for
   // Android, a button parked at the right edge for easy reach opened the 300px window
@@ -5372,7 +5372,7 @@
   // Used to (a) show where to buy each set member you still need and whether it's in stock,
   // (b) fill a set member's abroad price when Torn's item catalog hasn't cached a buy_price
   // yet, and (c) list Xanax's live per-country price/stock. Public/no-key, so it stays in
-  // the safe channel (no weav3r, no per-player calls). cloudRequest handles the transport
+  // the safe channel (no third-party price feeds, no per-player calls). cloudRequest handles the transport
   // split (GM_xmlhttpRequest on desktop to dodge torn.com's CSP, PDA bridge on the app).
   const YATA_TRAVEL_URL = 'https://yata.yt/api/v1/travel/export/';
   const YATA_MAX_AGE_MS = 10 * 60 * 1000;
@@ -8151,7 +8151,7 @@ yasukuni sword|65|70|49|54
   //
   // Field names are PROBED, not assumed. Torn's log shape for a mug has not been
   // confirmed here, and guessing at payload keys is the mistake that cost the
-  // MUGSHOT module six releases against the market DOM. Every probe reports the
+  // earlier market-DOM work many releases. Every probe reports the
   // key it matched, so one debug export turns this from a guess into a fact.
 
   // Anything whose key mentions "mug" wins; the explicit list is a fallback for
