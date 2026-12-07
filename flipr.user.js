@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.53.0
+// @version      2.54.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.53.0';
+  const SCRIPT_VERSION = '2.54.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -93,8 +93,39 @@
   // that moment, and its proceeds/profit are frozen into running totals - the same
   // "log it on the action once, ignore what happens after" rule the buy path uses.
   const SALES_KEY = 'flipr_sales_v1';
+  // Mugs seen before the purchase they belong to had a seller (see PENDING MUGS).
+  const PENDING_MUGS_KEY = 'flipr_pending_mugs_v1';
+  const PENDING_MUG_MAX = 50;
+  // BREAK-EVEN GUARD. Per-item record of what you have ACTUALLY been able to sell
+  // something for, so a purchase can be judged against your own realized exit
+  // rather than against the asking prices around it.
+  //
+  // Why this exists: a real ledger showed 21 Erotic DVDs bought at $4,590,999 and
+  // sold at ~$4,296,000 - a locked-in loss of $292,999/unit, decided at the moment
+  // of purchase, that no mug or market move could undo. That single buy price was
+  // ~84% of every loss recorded. Nothing in the panel compared the ask against the
+  // user's own exit price, so nothing could have flagged it.
+  //
+  // Deliberately its own uncapped store rather than a read over salesData.recent:
+  // `recent` is trimmed to RECENT_SALES_MAX, so the evidence for a slow-moving item
+  // silently disappears exactly when a long history is most useful.
+  const SELL_BENCH_KEY = 'flipr_sell_bench_v1';
+  // Below this many units sold, an average is noise, not a benchmark. Shown as
+  // "thin" rather than hidden, because a single real sale still beats a guess.
+  const SELL_BENCH_MIN_QTY = 2;
+  // Declared early (filled in the BREAK-EVEN GUARD section) so a cloud snapshot applied
+  // during init can reload it without a TDZ error.
+  let sellBench = { seeded: false, items: {} };
   const RECENT_SALES_MAX = 200; // cap on the per-sale detail list; the running totals are uncapped
-  const SALES_ROWS_SHOWN = 30; // how many of those rows are actually DRAWN (perf; totals cover all)
+  const SALES_PAGE_SIZE = 50; // Recent Sales rows drawn per page (perf; totals cover all, "show more" pages the rest)
+  // Recent Sales filter state (ephemeral, resets on reload). Declared up here, before
+  // anything can call renderProfits, so an init-time render never hits a TDZ error.
+  let salesQuery = '';
+  let salesMarket = 'all'; // all | item | bazaar | shop | trade | points
+  let salesResult = 'all'; // all | profit | loss | nobasis
+  let salesSort = 'newest'; // newest | oldest | profit | loss
+  let salesExportRows = []; // the current filtered+sorted view, snapshotted for the Export button
+  let salesShown = SALES_PAGE_SIZE;
   const DAILY_ROWS_SHOWN = 30; // how many recent days the "Profit by day" list draws
   const ITEM_ROWS_SHOWN = 25; // how many items the "Profit by item" list draws
 
@@ -131,6 +162,9 @@
   const CLOUD_SYNC_KEYS = [
     STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, LOG_STATE_KEY,
     PROCESSED_LOG_IDS_KEY, PROCESSED_TRADES_KEY, PENDING_TICKETS_KEY, SETTINGS_KEY, BACKFILL_KEY,
+    DISPOSALS_KEY, // Traded for Points / Used - its lots leave Holdings, so it must travel with them
+    SELL_BENCH_KEY, // break-even guard's realized sell prices - derived from sales, so it travels with them
+    PENDING_MUGS_KEY, // parked mug credits waiting for their purchase's seller - they belong to the lots
     // Diagnostics ride along so a maintainer can read WHY a device records nothing
     // straight from that device's own cloud doc. Pure diagnostics (see DIAG_KEY).
     DIAG_KEY,
@@ -138,7 +172,7 @@
   // Settings fields that belong to ONE device and are never adopted from
   // another device's cloud copy (see cloudApplySnapshot). manualScan is the one that
   // mattered: the PDA default (on) leaking to desktop switched desktop's API poll off.
-  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab', 'profitsOrder'];
+  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab', 'profitsOrder', 'closedSections', 'publicLook'];
 
   // Torn's Custom Key Builder, pre-filled for FLIPR. The three selections below are
   // genuinely all this script calls:
@@ -241,6 +275,32 @@
     },
   };
 
+  // Every stored JSON blob goes through these two. readJSON: an unreadable value is
+  // copied to <key>_corrupt before the fallback is returned, because the next save
+  // overwrites the original and the data would otherwise be gone for good.
+  // writeJSON: touch=false for device-local caches that must not count as a data
+  // change for cloud sync (it marks this device newest).
+  function readJSON(key, fallback) {
+    const raw = Store.get(key, null);
+    if (raw == null || raw === '') return fallback;
+    try { return JSON.parse(raw); } catch (e) {
+      try { Store.set(key + '_corrupt', raw); } catch (e2) { /* nothing more we can do */ }
+      try { Diag.bump('corruptJSON:' + key); } catch (e3) { /* Diag not up yet */ }
+      log('unreadable stored value, kept a copy in', key + '_corrupt', e);
+      return fallback;
+    }
+  }
+  function writeJSON(key, value, touch = true) {
+    try {
+      Store.set(key, JSON.stringify(value));
+      if (touch) cloudTouch();
+      return true;
+    } catch (e) {
+      log('save failed', key, e);
+      return false;
+    }
+  }
+
   // Set by the CLOUD SYNC section once it initializes. Every saver below calls it
   // after a successful write; it is a no-op until (and unless) the user turns sync
   // on. Declared here so the savers can reference it before that section is parsed.
@@ -296,11 +356,11 @@
       d.updatedAt = Date.now();
       d.scriptVersion = SCRIPT_VERSION;
       try { d.env = { isPDA: isPDA(), useGM: USE_GM_STORAGE, viewport: `${window.innerWidth}x${window.innerHeight}` }; } catch (e) { /* ignore */ }
+      // No cloudTouch here on purpose: it would mark this device's data as newest and
+      // upload its (possibly stale) snapshot over another device's real edits, every few
+      // seconds while trade gates or failed polls keep bumping. The trace rides along
+      // on the next real data push (cloudBuildSnapshot reads DIAG_KEY).
       try { Store.set(DIAG_KEY, JSON.stringify(d)); } catch (e) { /* ignore */ }
-      // A sale/trade that bails at an early gate changes no other state, so nothing
-      // else would ever call cloudTouch - Diag has to schedule its own push or the
-      // trace never leaves the device. Safe: cloudTouch is a no-op until sync is on.
-      try { cloudTouch(); } catch (e) { /* ignore */ }
     }
     // Coalesce a burst of events (one poll can process 100 log entries) into a
     // single write + push instead of hammering storage and the debounced uploader.
@@ -349,23 +409,12 @@
   })();
 
   function loadLots() {
-    try {
-      const raw = Store.get(STORAGE_KEY, '[]');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (e) {
-      log('loadLots failed, resetting', e);
-      return [];
-    }
+    const parsed = readJSON(STORAGE_KEY, []);
+    return Array.isArray(parsed) ? parsed : [];
   }
 
   function saveLots(lots) {
-    try {
-      Store.set(STORAGE_KEY, JSON.stringify(lots));
-      cloudTouch();
-    } catch (e) {
-      log('saveLots failed', e);
-    }
+    writeJSON(STORAGE_KEY, lots);
   }
 
   // A saved panel position is only usable if both numbers are there - a partial or
@@ -384,8 +433,7 @@
 
   function loadSettings() {
     try {
-      const raw = Store.get(SETTINGS_KEY, '{}');
-      const parsed = JSON.parse(raw);
+      const parsed = readJSON(SETTINGS_KEY, {}) || {};
       return {
         feeMode: ['bazaar', 'standard', 'anon'].includes(parsed.feeMode) ? parsed.feeMode : 'bazaar',
         collapsed: !!parsed.collapsed,
@@ -400,8 +448,6 @@
         // Record completed player trades (trade.php) as buys/sales (see the PLAYER
         // TRADE LOG section). On by default.
         trackTrades: typeof parsed.trackTrades === 'boolean' ? parsed.trackTrades : true,
-        // Trade-flow probe (read-only diagnostic; see TRADE PROBE). Off by default.
-        tradeProbe: typeof parsed.tradeProbe === 'boolean' ? parsed.tradeProbe : false,
         // Manual-scan mode. When ON, FLIPR does NOT run the repeating API log
         // poll and does NOT poll on page load - the capture path is the instant
         // on-page detection (if that box is on, it catches a buy the moment it
@@ -446,9 +492,13 @@
         pointsSellPrice: Number.isFinite(Number(parsed.pointsSellPrice)) ? Math.max(0, Number(parsed.pointsSellPrice)) : 0,
         // Order of the Profits tab sections, moved with the arrows on each header.
         profitsOrder: readProfitsOrder(parsed.profitsOrder),
+        // Profits/Settings sections folded shut by tapping their header (per device).
+        closedSections: Array.isArray(parsed.closedSections) ? parsed.closedSections.filter((k) => typeof k === 'string') : [],
+        // Settings > Look: use FLIPR's classic (2.53) styling instead of the default.
+        publicLook: parsed.publicLook === true,
       };
     } catch (e) {
-      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, tradeProbe: false, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, profitsOrder: readProfitsOrder(null) };
+      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false };
     }
   }
 
@@ -464,8 +514,7 @@
 
   function saveSettings(settings) {
     try {
-      Store.set(SETTINGS_KEY, JSON.stringify(settings));
-      cloudTouch();
+      writeJSON(SETTINGS_KEY, settings);
     } catch (e) {
       log('saveSettings failed', e);
     }
@@ -473,21 +522,11 @@
 
   // Disposals ledger load/save (mirror loadLots/saveLots). See DISPOSALS_KEY.
   function loadDisposals() {
-    try {
-      const raw = Store.get(DISPOSALS_KEY, '[]');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (e) {
-      log('loadDisposals failed, resetting', e);
-      return [];
-    }
+    const parsed = readJSON(DISPOSALS_KEY, []);
+    return Array.isArray(parsed) ? parsed : [];
   }
   function saveDisposals() {
-    try {
-      Store.set(DISPOSALS_KEY, JSON.stringify(disposals));
-    } catch (e) {
-      log('saveDisposals failed', e);
-    }
+    writeJSON(DISPOSALS_KEY, disposals);
   }
   let lots = loadLots();
   let disposals = loadDisposals();
@@ -518,8 +557,7 @@
 
   function loadItemCatalog() {
     try {
-      const raw = Store.get(ITEM_CATALOG_KEY, '{}');
-      const parsed = JSON.parse(raw);
+      const parsed = readJSON(ITEM_CATALOG_KEY, {}) || {};
       return {
         fetchedAt: typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : 0,
         names: parsed.names && typeof parsed.names === 'object' ? parsed.names : {},
@@ -535,30 +573,16 @@
   }
 
   function saveItemCatalog(catalog) {
-    try {
-      Store.set(ITEM_CATALOG_KEY, JSON.stringify(catalog));
-    } catch (e) {
-      log('saveItemCatalog failed', e);
-    }
+    writeJSON(ITEM_CATALOG_KEY, catalog, false); // daily cache, not synced
   }
 
   function loadLogState() {
-    try {
-      const raw = Store.get(LOG_STATE_KEY, '{}');
-      const parsed = JSON.parse(raw);
-      return { lastTimestamp: typeof parsed.lastTimestamp === 'number' ? parsed.lastTimestamp : 0 };
-    } catch (e) {
-      return { lastTimestamp: 0 };
-    }
+    const parsed = readJSON(LOG_STATE_KEY, {}) || {};
+    return { lastTimestamp: typeof parsed.lastTimestamp === 'number' ? parsed.lastTimestamp : 0 };
   }
 
   function saveLogState(stateObj) {
-    try {
-      Store.set(LOG_STATE_KEY, JSON.stringify(stateObj));
-      cloudTouch();
-    } catch (e) {
-      log('saveLogState failed', e);
-    }
+    writeJSON(LOG_STATE_KEY, stateObj);
   }
 
   // Lifetime points-purchase lots - a list of {qty, unitCost, ts}, one entry
@@ -568,8 +592,7 @@
   // below for why points are tracked separately from lots/Holdings.
   function loadPointsStats() {
     try {
-      const raw = Store.get(POINTS_STATS_KEY, '[]');
-      const parsed = JSON.parse(raw);
+      const parsed = readJSON(POINTS_STATS_KEY, []);
       if (Array.isArray(parsed)) {
         return parsed.filter((p) => p && p.qty > 0 && p.unitCost >= 0);
       }
@@ -588,12 +611,7 @@
   }
 
   function savePointsStats(pointsLots) {
-    try {
-      Store.set(POINTS_STATS_KEY, JSON.stringify(pointsLots));
-      cloudTouch();
-    } catch (e) {
-      log('savePointsStats failed', e);
-    }
+    writeJSON(POINTS_STATS_KEY, pointsLots);
   }
 
   // Realized-sales store: ONE object holding lifetime running totals (never
@@ -689,7 +707,7 @@
   }
   function loadSales() {
     try {
-      const parsed = JSON.parse(Store.get(SALES_KEY, '{}'));
+      const parsed = readJSON(SALES_KEY, {});
       const totals = Object.assign(emptySalesTotals(), parsed && parsed.totals);
       const recent = Array.isArray(parsed && parsed.recent) ? parsed.recent : [];
       // Permanent per-day profit ledger, keyed YYYY-MM-DD. Unlike
@@ -720,34 +738,19 @@
     }
   }
   function saveSales(data) {
-    try {
-      Store.set(SALES_KEY, JSON.stringify(data));
-      cloudTouch();
-    } catch (e) {
-      log('saveSales failed', e);
-    }
+    writeJSON(SALES_KEY, data);
   }
 
   // The permanent "already stored" ledger for the API path: a flat list of every
   // Torn log-entry id that has ever been turned into a lot. Kept as an array (for
   // FIFO capping) mirrored by a Set (for O(1) lookup).
   function loadProcessedLogIds() {
-    try {
-      const raw = Store.get(PROCESSED_LOG_IDS_KEY, '[]');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.map(String) : [];
-    } catch (e) {
-      return [];
-    }
+    const parsed = readJSON(PROCESSED_LOG_IDS_KEY, []);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
   }
 
   function saveProcessedLogIds(ids) {
-    try {
-      Store.set(PROCESSED_LOG_IDS_KEY, JSON.stringify(ids));
-      cloudTouch();
-    } catch (e) {
-      log('saveProcessedLogIds failed', e);
-    }
+    writeJSON(PROCESSED_LOG_IDS_KEY, ids);
   }
 
   // Bidirectional DOM<->API reconciliation tickets, shape { dom: {fp:[expiryMs]},
@@ -765,21 +768,12 @@
       }
       return out;
     };
-    try {
-      const parsed = JSON.parse(Store.get(PENDING_TICKETS_KEY, '{}'));
-      return { dom: norm(parsed && parsed.dom), api: norm(parsed && parsed.api) };
-    } catch (e) {
-      return { dom: {}, api: {} };
-    }
+    const parsed = readJSON(PENDING_TICKETS_KEY, {});
+    return { dom: norm(parsed && parsed.dom), api: norm(parsed && parsed.api) };
   }
 
   function saveTickets(t) {
-    try {
-      Store.set(PENDING_TICKETS_KEY, JSON.stringify(t));
-      cloudTouch();
-    } catch (e) {
-      log('saveTickets failed', e);
-    }
+    writeJSON(PENDING_TICKETS_KEY, t);
   }
 
   let itemCatalog = loadItemCatalog();
@@ -813,7 +807,9 @@
     return processedLogIdSet.has(String(id));
   }
   // Records an id as stored-forever. Returns false if it was already recorded
-  // (caller can treat that as "someone already handled this entry").
+  // (caller can treat that as "someone already handled this entry"). In memory only:
+  // processLogEntries (the only caller) saves the list once per batch.
+  let processedLogIdsDirty = false;
   function markLogIdProcessed(id) {
     const key = String(id);
     if (processedLogIdSet.has(key)) return false;
@@ -823,7 +819,7 @@
       const dropped = processedLogIds.shift();
       processedLogIdSet.delete(dropped);
     }
-    saveProcessedLogIds(processedLogIds);
+    processedLogIdsDirty = true;
     return true;
   }
 
@@ -1125,6 +1121,8 @@
       Store.set(SETTINGS_KEY, JSON.stringify(merged));
     } catch (e) { log('cloud settings merge failed', e); }
     lots = loadLots();
+    disposals = loadDisposals();
+    sellBench = loadSellBench();
     settings = loadSettings();
     logState = loadLogState();
     pointsLots = loadPointsStats();
@@ -1279,13 +1277,14 @@
   // match the EXACT copy it came from (see consumeLotsForSale). Kept as a `uids`
   // ARRAY because a lot can hold several merged copies; only non-null uids are
   // tracked, so stackables (uid null) just carry an empty list and behave as before.
-  function addLot(itemName, qty, unitCost, source, stats, uid) {
+  function addLot(itemName, qty, unitCost, source, stats, uid, seller) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     unitCost = Number(unitCost);
     if (!itemName || !(qty > 0) || !(unitCost >= 0)) return null;
     stats = stats && (stats.dmg != null || stats.acc != null || stats.armor != null || stats.quality != null || stats.bonusPct != null) ? stats : null;
     const statsKey = statsKeyOf(stats);
+    const sellerKey = seller == null || seller === '' ? null : String(seller);
 
     const existing = lots.find(
       (l) =>
@@ -1293,7 +1292,9 @@
         !importHidesLot(l) &&
         normalize(l.itemName) === normalize(itemName) &&
         Math.round(l.unitCost) === Math.round(unitCost) &&
-        (l.statsKey ?? null) === statsKey
+        (l.statsKey ?? null) === statsKey &&
+        // Different sellers stay separate lots: a mug credit belongs to one seller's purchase.
+        (l.seller ?? null) === sellerKey
     );
     if (existing) {
       existing.qty += qty;
@@ -1315,6 +1316,19 @@
       stats, // { dmg, acc } best-effort DOM read, or null if not captured/not applicable
       statsKey,
       uids: uid != null ? [uid] : [], // per-copy instance ids in this lot (API path only)
+      // Who you bought from, straight off the log entry's data.seller. null on
+      // the instant DOM path, which never sees one. This is the join key a mug
+      // credit matches on.
+      seller: sellerKey,
+      // Total mugged back off this seller and credited against THIS lot.
+      // Deliberately kept separate from unitCost rather than folded into it:
+      // what you paid and what you clawed back are different facts, and a
+      // destructive edit could not be undone or explained later. Effective cost
+      // is unitCost - mugCredit/qty, computed where it is displayed.
+      mugCredit: 0,
+      // Log entry ids already credited here, so a re-poll of the same mug cannot
+      // discount the same lot twice.
+      mugRefs: [],
     };
     lots.push(lotEntry);
     saveLots(lots);
@@ -1343,6 +1357,23 @@
       target.uids.push(uid);
       saveLots(lots);
     }
+  }
+
+  function annotateLotSeller(itemName, unitCost, seller) {
+    if (seller == null || seller === '') return null;
+    const key = normalize(itemName);
+    const price = Math.round(Number(unitCost));
+    let target = null;
+    for (const l of lots) {
+      if (l.qty <= 0 || normalize(l.itemName) !== key || Math.round(l.unitCost) !== price) continue;
+      if (l.seller != null && l.seller !== '') continue; // already attributed
+      if (!target || l.ts > target.ts) target = l;
+    }
+    if (target) {
+      target.seller = String(seller);
+      saveLots(lots);
+    }
+    return target;
   }
 
   function removeLot(id) {
@@ -1380,11 +1411,12 @@
       if (lotEntry.qty <= 0) continue;
       const key = lumpKeyOf(lotEntry);
       if (!byItem.has(key)) {
-        byItem.set(key, { key, itemName: lotEntry.itemName, qty: 0, totalCost: 0, stats: lotEntry.stats ?? null });
+        byItem.set(key, { key, itemName: lotEntry.itemName, qty: 0, totalCost: 0, mugCredit: 0, stats: lotEntry.stats ?? null });
       }
       const h = byItem.get(key);
       h.qty += lotEntry.qty;
-      h.totalCost += lotEntry.qty * lotEntry.unitCost;
+      h.totalCost += Math.max(0, lotEntry.qty * lotEntry.unitCost - (lotEntry.mugCredit || 0));
+      h.mugCredit += lotEntry.mugCredit || 0;
     }
     return [...byItem.values()]
       .map((h) => ({ ...h, avgCost: h.totalCost / h.qty }))
@@ -1413,6 +1445,16 @@
   // each individual purchase price. Both shapes expose the same
   // {id, itemName, qty, unitCost} contract so every caller below can stay
   // agnostic to which mode is active.
+  // What a unit of this entry ACTUALLY cost, after money mugged back off the seller.
+  // Safe for both display modes: lump entries carry no mugCredit (it is already netted
+  // into avgCost by getHoldings), so the subtraction is a no-op and cannot double-count.
+  function effectiveUnitCost(entry) {
+    const qty = Math.max(1, Number(entry.qty) || 1);
+    const credit = Number(entry.mugCredit) || 0;
+    // Floored at 0: mugging back more than you paid is a free win, not a negative cost.
+    return Math.max(0, (Number(entry.unitCost) * qty - credit) / qty);
+  }
+
   function getDisplayEntries() {
     if (settings.holdingsMode === 'lump') {
       return getHoldings().map((h) => ({
@@ -1847,6 +1889,22 @@
     });
   }
 
+  // Click a matched sale row to record the mug you took off that seller, for a buy-mug
+  // whose goods were already sold (no lot left to carry the credit). Display-only, like
+  // the manual cost basis: never written into the frozen lifetime totals. Blank or 0 clears.
+  function startSaleMugEdit(metaSpan, rec) {
+    startInlineEdit(metaSpan, {
+      value: Number(rec.mugCredit) > 0 ? String(Math.round(Number(rec.mugCredit))) : '',
+      placeholder: 'mug amount',
+      title: 'Enter to save, Escape to cancel, blank to clear',
+    }, (val) => {
+      const v = Math.max(0, parseMoneyInput(String(val).trim()) || 0);
+      if (v > 0) rec.mugCredit = v;
+      else delete rec.mugCredit;
+      saveSales(salesData);
+    });
+  }
+
   // Swaps a Holdings row's price text for an input. Commit-on-blur is deliberate: the
   // common case is typing a number and clicking back onto the page, and losing that
   // silently would be worse than the rare accidental save, which Escape and a re-edit
@@ -2081,6 +2139,24 @@
   // A sale of crime/OC loot, or of anything bought before FLIPR was installed, matches
   // nothing and comes back all-untracked - honest, not a bug. The consumed lot's stats
   // ride along only for display.
+  // Per-remaining-unit mug credit on a lot. Uses the lot's CURRENT qty, so it must be
+  // read before that qty is decremented. Returns 0 for an empty or credit-less lot.
+  function creditPerUnit(lot) {
+    const credit = Number(lot.mugCredit) || 0;
+    const qty = Number(lot.qty) || 0;
+    return qty > 0 ? credit / qty : 0;
+  }
+
+  // Remove the mug credit belonging to `take` units, leaving the rest on the units that
+  // stay. Keeps a partially-sold lot's remaining basis correct: 15 packs with a
+  // $5,983,069 credit, sell 5, and the 10 left keep $3,988,713 - same $4,001,129 effective
+  // cost per unit as before, which is exactly what getHoldings should still report.
+  function drawDownMugCredit(lot, take) {
+    const credit = Number(lot.mugCredit) || 0;
+    if (!(credit > 0)) return;
+    lot.mugCredit = Math.max(0, credit - creditPerUnit(lot) * take);
+  }
+
   // `prefer` (optional) is a lot predicate: matching lots are consumed FIRST (still
   // oldest-first among themselves), then plain FIFO for any remainder. Only the manual
   // "sell this row" entry passes it, so the row you clicked is the one that sells -
@@ -2101,7 +2177,8 @@
       );
       if (exact) {
         matchedQty += 1;
-        matchedCost += exact.unitCost;
+        matchedCost += Math.max(0, exact.unitCost - creditPerUnit(exact));
+        drawDownMugCredit(exact, 1);
         if (exact.stats) matchedStats = exact.stats;
         exact.uids = exact.uids.filter((u) => u !== saleUid);
         exact.qty -= 1;
@@ -2118,7 +2195,8 @@
         if (remaining <= 0) break;
         const take = Math.min(lot.qty, remaining);
         matchedQty += take;
-        matchedCost += take * lot.unitCost;
+        matchedCost += Math.max(0, take * lot.unitCost - creditPerUnit(lot) * take);
+        drawDownMugCredit(lot, take);
         if (matchedStats === null && lot.stats) matchedStats = lot.stats;
         lot.qty -= take;
         // Drop the consumed copies' uids from the front so the lot's uid list never
@@ -2202,6 +2280,15 @@
       ts,
       stats: matchedStats,
     };
+    // Feed the break-even guard. Done for EVERY sale, including ones with no cost
+    // basis: "what does this sell for" is a separate question from "what did it
+    // cost me", and crime-loot sales are perfectly good evidence of the former.
+    // 'shop' sales are at Big Al's fixed NPC price, not a market exit, so they are
+    // excluded here (like points) - they would drag your realized-sell benchmark
+    // below what the item actually fetches on the market.
+    if (market !== 'points' && market !== 'shop') noteSaleForBench(itemName, qty, proceeds, ts);
+    saveSellBench();
+
     // Seed (if needed) BEFORE pushing, so a first-time seed can't count this sale twice.
     bookItemSale(itemLedger(), record, 1);
     salesData.recent.push(record);
@@ -2221,6 +2308,8 @@
   function clearSalesHistory() {
     salesData = { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     Store.del(SALES_KEY);
+    sellBench = { seeded: false, items: {} };
+    Store.del(SELL_BENCH_KEY);
   }
 
   // Player request (-KD, 2026-11-28): clear the running "Realized profit" + Recent
@@ -2328,6 +2417,81 @@
     cleanupHost.fliprCleanupOldTrades = cleanupOldTrades;
   } catch (e) { /* page exposure is best-effort */ }
 
+  ////////////////////////////////////////////////////////////////////////////
+  ////  BREAK-EVEN GUARD
+  ////////////////////////////////////////////////////////////////////////////
+
+  sellBench = loadSellBench();
+
+  function loadSellBench() {
+    const parsed = readJSON(SELL_BENCH_KEY, null);
+    if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') {
+      return { seeded: !!parsed.seeded, items: parsed.items };
+    }
+    return { seeded: false, items: {} };
+  }
+
+  function saveSellBench(touch = true) {
+    writeJSON(SELL_BENCH_KEY, sellBench, touch);
+  }
+
+  // Fold one sale into the per-item benchmark. Uses NET proceeds, because what
+  // matters when judging a buy price is what actually reached you, not the gross
+  // the listing showed - an Item Market sale hands over 5% less than its sticker.
+  function noteSaleForBench(itemName, qty, proceeds, ts) {
+    const key = normalize(itemName);
+    if (!key || !(qty > 0) || !(proceeds > 0)) return;
+    const row = sellBench.items[key] || { name: itemName, qty: 0, proceeds: 0, lastTs: 0 };
+    row.name = itemName;
+    row.qty += qty;
+    row.proceeds += proceeds;
+    row.lastTs = Math.max(row.lastTs || 0, ts || 0);
+    sellBench.items[key] = row;
+  }
+
+  // One-shot backfill from whatever detail rows survive in salesData.recent.
+  // Without this the guard is inert until you happen to sell something again,
+  // which is the worst possible moment to start learning your own exit price.
+  // Only the capped `recent` list carries per-item detail, so this recovers what
+  // it can and no more; from here the live path keeps it complete.
+  function seedSellBench() {
+    if (sellBench.seeded) return;
+    for (const rec of salesData.recent || []) {
+      // Points have no item identity to benchmark, and a zero-proceeds row is noise.
+      if (rec.market === 'points' || rec.market === 'shop') continue;
+      noteSaleForBench(rec.itemName, rec.qty, rec.proceeds, rec.ts);
+    }
+    sellBench.seeded = true;
+    saveSellBench(false); // a startup rebuild, not a user change - must not mark this device newest in the cloud
+  }
+
+  // Your realized average NET sell price for an item, or null when you have never
+  // sold one. `thin` marks a sample too small to lean on.
+  function sellBenchmark(itemName) {
+    const row = sellBench.items[normalize(itemName)];
+    if (!row || !(row.qty > 0) || !(row.proceeds > 0)) return null;
+    return {
+      unit: row.proceeds / row.qty,
+      qty: row.qty,
+      thin: row.qty < SELL_BENCH_MIN_QTY,
+      lastTs: row.lastTs || 0,
+    };
+  }
+
+  // Judge a buy price against that benchmark. Returns null when there is no
+  // benchmark - an unknown must never read as an endorsement.
+  function judgeBuyPrice(itemName, unitCost) {
+    const bench = sellBenchmark(itemName);
+    if (!bench || !(unitCost > 0)) return null;
+    const marginPerUnit = bench.unit - unitCost;
+    return {
+      bench,
+      marginPerUnit,
+      pctOver: ((unitCost - bench.unit) / bench.unit) * 100,
+      underwater: marginPerUnit < 0,
+    };
+  }
+
   // Confirmed sell log-entry types (numeric details.id, read off the live log):
   // 1113 Item market sell, 1104 its legacy variant, 1226 Bazaar sell, 1221 its
   // legacy variant, 5011 Points market sell, 4210 Item shop sell (city shops).
@@ -2434,6 +2598,250 @@
 
   const style = document.createElement('style');
   style.textContent = `
+    /* PRIVATE BUILD: retheme to match the Bazaar Prices panel (dark #1c1c1c,
+       teal #7cc accent, grey buttons, 6px radius, system font). Structure and
+       class names are unchanged from public FLIPR - only the palette differs. */
+    /* 300 -> 380. A Holdings row now carries name, quantity, unit price, mug credit and
+       a whole-lot profit figure; at 300px that could not fit without ellipsis eating
+       something that mattered. */
+    /* ----------------------------------------------------------------------
+       DESIGN TOKENS (A1 - foundation). One palette, tuned in one place.
+       Every value here equals the prior hardcoded colour, so this pass is
+       VISUALLY IDENTICAL - a safe base. The accent-unify, contrast and motion
+       polish come next as deliberate token-value tweaks. Namespaced --flipr-*
+       on :root so only our own rules consume them; nothing of Torn's is touched.
+       The docked bottom-bar button keeps its own Torn-bar blue on purpose
+       (--flipr-dock*, see #flipr-dock-btn). A single :root here also feeds the
+       other three IIFEs' rules once we migrate them, since :root inherits. */
+    :root {
+      --flipr-bg: #1c1c1c;            /* panel / toast / popover background */
+      --flipr-surface: #262626;       /* header, tab rest */
+      --flipr-surface-2: #333;        /* tab hover */
+      --flipr-sunken: #111;           /* inputs, result box, textarea */
+      --flipr-border: #3a3a3a;        /* panel + control borders */
+      --flipr-divider: #2a2a2a;       /* section / row dividers */
+      --flipr-input-border: #555;     /* text input outline */
+      --flipr-text: #eee;             /* primary text */
+      --flipr-label: #bbb;            /* field labels */
+      --flipr-dim: #999;              /* meta / secondary */
+      --flipr-faint: #8a8a8a;         /* hints (A4: lifted from #777 -> ~4.9:1 on bg) */
+      --flipr-accent: #7cc;           /* teal - headers, tabs, section titles */
+      --flipr-status: #8cc;           /* status line */
+      --flipr-grip: var(--flipr-accent); /* resize grip stripes -> teal (A2 unify) */
+      --flipr-profit: #6c6;           /* green - gains, accents */
+      --flipr-profit-hover: #cfc;     /* meta hover */
+      --flipr-loss: #e5534b;          /* red - losses, warnings */
+      --flipr-x: #a55;                /* remove (x) button */
+      --flipr-btn: #3a3a3a;           /* grey button */
+      --flipr-btn-hover: #4a4a4a;
+      --flipr-danger: #5a2d2d;        /* danger button */
+      --flipr-danger-hover: #6e3838;
+      --flipr-dock: #2f6fbf;          /* Torn bottom-bar tile (intentional blue) */
+      --flipr-dock-hover: #3a80d6;
+      --flipr-dock-border: #1d477e;
+      --flipr-shadow: 0 6px 20px rgba(0,0,0,0.5);
+      --flipr-r-sm: 3px;              /* inputs, small buttons */
+      --flipr-r-md: 4px;              /* result box, dock tile */
+      --flipr-r-lg: 6px;              /* panel, toast, popover */
+    }
+    #flipr-panel { position: fixed; top: 0; right: 10px; width: 380px;
+      background: var(--flipr-bg); color: var(--flipr-text); border: 1px solid var(--flipr-border);
+      border-radius: var(--flipr-r-lg); font: 12px/1.4 -apple-system, Segoe UI, Roboto, sans-serif; z-index: 999999;
+      box-shadow: var(--flipr-shadow); }
+    #flipr-panel.flipr-collapsed .flipr-body { display: none; }
+    /* Collapsed = a small round draggable button instead of the full-width bar.
+       width/height are !important so they beat the inline width the resize grip
+       leaves on the panel (otherwise a resized-then-collapsed panel keeps that
+       wide inline width and border-radius:50% renders it as a flat ellipse). */
+    #flipr-panel.flipr-collapsed { width: 44px !important; height: 44px !important; border-radius: 50%; overflow: hidden; }
+    /* Manual resize grip (bottom-right corner). Pointer-driven, not CSS resize,
+       so it behaves the same on the PDA as on desktop (see makePanelResizable).
+       The width is set on the panel and the scroll height on .flipr-body; both
+       persist in settings.panelSize. Hidden while collapsed - a puck has nothing
+       to resize. The stripes are just a diagonal grip hint. */
+    #flipr-resize { position: absolute; right: 3px; bottom: 3px; width: 15px; height: 15px;
+      cursor: nwse-resize; z-index: 3; opacity: 0.45; touch-action: none;
+      background: linear-gradient(135deg, transparent 0 45%, var(--flipr-grip) 45% 55%, transparent 55% 68%, var(--flipr-grip) 68% 78%, transparent 78%); }
+    #flipr-resize:hover { opacity: 0.85; }
+    #flipr-panel.flipr-collapsed #flipr-resize { display: none; }
+    #flipr-header { display: flex; justify-content: space-between; align-items: center;
+      padding: 7px 9px; background: var(--flipr-surface); border-bottom: 1px solid var(--flipr-border); border-radius: var(--flipr-r-lg) var(--flipr-r-lg) 0 0; cursor: grab;
+      user-select: none; touch-action: none; }
+    /* touch-action: none lets a touch drag on the handle move the panel instead of
+       the webview claiming the gesture for scrolling. */
+    #flipr-header:active { cursor: grabbing; }
+    #flipr-panel.flipr-collapsed #flipr-header { width: 100%; height: 100%; border-radius: 50%;
+      justify-content: center; padding: 0; border-bottom: 0; }
+    #flipr-header b { color: var(--flipr-accent); font-size: 13px; }
+    .flipr-header-mini { display: none; color: var(--flipr-accent); font-weight: bold; font-size: 16px; }
+    #flipr-panel.flipr-collapsed .flipr-header-full { display: none; }
+    #flipr-panel.flipr-collapsed .flipr-header-mini { display: inline; }
+    /* Docked launcher (settings.launcherMode === 'docked', see DOCKED LAUNCHER).
+       In this mode "closed" means the whole panel is hidden and reopened from a
+       button in Torn's bottom bar, instead of shrinking to a floating round
+       puck. Two classes beat the single-class .flipr-collapsed rule above, so
+       display:none wins over the 44px circle. The expanded panel is unchanged. */
+    #flipr-panel.flipr-docked.flipr-collapsed { display: none; }
+    /* The button dropped into Torn's bottom bar. It borrows the Notes/People
+       button's own class list (see ensureDockButton) so it lands in the bar's
+       slot and takes taps the same way they do; these rules restyle it into a
+       filled blue "F" tile - FLIPR's own Flip-tab blue and white - so it reads
+       as a real bar icon alongside the others rather than bare text. Its box is
+       sized in JS to sit level with the neighbouring icons. An #id selector beats
+       Torn's single-class rules, so our colours win even over the borrowed class. */
+    #flipr-dock-btn { display: inline-flex; align-items: center; justify-content: center;
+      box-sizing: border-box; width: 24px; height: 24px; padding: 0; border-radius: var(--flipr-r-md);
+      background: var(--flipr-dock); color: #fff; border: 1px solid var(--flipr-dock-border); box-shadow: none;
+      font-weight: bold; font-size: 14px; line-height: 1; text-indent: 0;
+      cursor: pointer; user-select: none; touch-action: none; vertical-align: middle; }
+    /* touch-action: none so a touch-drag to reorder moves the button instead of
+       the webview grabbing the gesture to scroll. A plain tap still opens it. */
+    #flipr-dock-btn:hover { background: var(--flipr-dock-hover); color: #fff; }
+    #flipr-dock-btn.flipr-dock-dragging { opacity: 0.55; cursor: grabbing; }
+    #flipr-status-line { margin-bottom: 10px; color: var(--flipr-status); font-size: 10px; }
+    #flipr-status-line:empty { display: none; }
+    #flipr-status-line.flipr-status-warn { color: var(--flipr-loss); }
+    .flipr-body { padding: 9px; max-height: min(520px, calc(100vh - 110px)); overflow-y: auto;
+      box-sizing: border-box; }
+    .flipr-section { margin-bottom: 12px; border-top: 1px solid var(--flipr-divider); padding-top: 10px; }
+    .flipr-section:first-child { border-top: none; padding-top: 0; }
+    #flipr-panel .flipr-section h4 { margin: 2px 0 6px; color: var(--flipr-accent); font-size: 9px; font-weight: bold;
+      text-transform: uppercase; letter-spacing: 0.03em; }
+    .flipr-row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
+    .flipr-row label { flex: 1; color: var(--flipr-label); }
+    .flipr-row input, .flipr-row select { flex: 1; min-width: 0; height: 24px; box-sizing: border-box;
+      background: var(--flipr-sunken); color: var(--flipr-text); border: 1px solid var(--flipr-input-border); border-radius: var(--flipr-r-sm); padding: 1px 7px;
+      font: inherit; }
+    .flipr-row input.flipr-input-price { flex: 0 0 110px; text-align: center; }
+    .flipr-sale-del { flex: 0 0 auto; margin-left: 6px; color: #777; cursor: pointer; font-size: 11px; padding: 0 2px; }
+    .flipr-sale-del:hover { color: #e66; }
+    .flipr-row input.flipr-input-qty { flex: 0 0 90px; text-align: center; }
+    .flipr-checkbox-row { display: flex; align-items: center; gap: 6px; color: var(--flipr-label); cursor: pointer; }
+    .flipr-checkbox-row input { margin: 0; }
+    .flipr-btn { background: var(--flipr-btn); color: var(--flipr-text); border: 0; border-radius: var(--flipr-r-sm);
+      height: 24px; padding: 0 10px; cursor: pointer; font: inherit; font-size: 11px; }
+    .flipr-btn:hover { background: var(--flipr-btn-hover); }
+    .flipr-sortlink { background: none; border: 0; padding: 0 6px 0 0; color: var(--flipr-link, #7cc);
+      cursor: pointer; font: inherit; font-size: 11px; }
+    .flipr-moves { margin-left: auto; display: inline-flex; gap: 2px; }
+    .flipr-move { background: none; border: 0; padding: 0 4px; color: inherit; opacity: 0.6; cursor: pointer;
+      font: inherit; font-size: 11px; line-height: 1; text-shadow: none; }
+    .flipr-move:hover { opacity: 1; }
+    .flipr-foldable > h4 { cursor: pointer; user-select: none; }
+    .flipr-chev { display: inline-block; width: 1em; opacity: 0.7; }
+    .flipr-section.flipr-sec-closed > :not(h4) { display: none !important; }
+    #flipr-panel .flipr-section.flipr-sec-closed { padding-bottom: 0; }
+    #flipr-panel .flipr-section.flipr-sec-closed > h4 { margin-bottom: 0; }
+    .flipr-sortlink.flipr-on { font-weight: bold; text-decoration: underline; }
+    .flipr-btn.flipr-btn-danger { background: var(--flipr-danger); }
+    .flipr-btn.flipr-btn-danger:hover { background: var(--flipr-danger-hover); }
+    .flipr-btn.flipr-btn-block { display: block; width: 100%; height: auto; padding: 7px; margin-top: 4px; }
+    #flipr-holdings { max-height: 180px; overflow-y: auto; overflow-x: hidden; } /* rows use margin 0 -5px; without this they force a sideways scrollbar */
+    .flipr-holding { display: flex; justify-content: space-between; align-items: center;
+      padding: 4px 0; border-bottom: 1px solid var(--flipr-divider); gap: 4px; }
+    .flipr-holding:last-child { border-bottom: none; }
+    /* min-width stops the name being crushed to nothing. It is the only flex:1 item, so
+       it absorbed every squeeze: once a row carried price + "mug -$5,983,069" + the
+       break-even flag + the X, "Drug Pack" rendered as "Drug ..." in a 302px panel.
+       The meta may now shrink and ellipsis too (its full text is on hover), because a
+       readable item name matters more than the tail of the cost string. */
+    .flipr-holding-name { flex: 1 1 auto; min-width: 76px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--flipr-text); }
+    .flipr-holding-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; color: var(--flipr-dim); font-size: 10px; }
+    .flipr-holding-meta:hover { color: var(--flipr-profit-hover); text-decoration: underline dotted; }
+    .flipr-price-edit { width: 96px; background: var(--flipr-sunken); color: var(--flipr-text); border: 1px solid var(--flipr-profit);
+      border-radius: var(--flipr-r-sm); font: 11px monospace; padding: 1px 4px; }
+    .flipr-x { background: none; border: none; color: var(--flipr-x); cursor: pointer; font: inherit;
+      padding: 0 3px; }
+    .flipr-empty { color: var(--flipr-dim); font-style: italic; }
+    .flipr-result { margin-top: 6px; padding: 8px; border-radius: var(--flipr-r-md); background: var(--flipr-sunken); }
+    .flipr-result .flipr-verdict { font-weight: bold; }
+    .flipr-result.flipr-profit .flipr-verdict { color: var(--flipr-profit); }
+    .flipr-result.flipr-loss .flipr-verdict { color: var(--flipr-loss); }
+    .flipr-result div:last-child { color: var(--flipr-dim); font-size: 10px; margin-top: 2px; }
+    .flipr-toast { position: fixed; top: 0; right: 320px; max-width: 260px;
+      background: var(--flipr-bg); color: var(--flipr-text); border: 1px solid var(--flipr-border); border-left: 3px solid var(--flipr-profit);
+      border-radius: var(--flipr-r-lg); padding: 8px 22px 8px 10px; font: 12px/1.4 -apple-system, Segoe UI, Roboto, sans-serif; z-index: 999999;
+      box-shadow: var(--flipr-shadow); cursor: pointer; }
+    .flipr-toast button { margin-top: 6px; }
+    .flipr-toast-close { position: absolute; top: 4px; right: 6px; color: var(--flipr-dim); font-size: 13px;
+      line-height: 1; cursor: pointer; }
+    .flipr-toast-close:hover { color: var(--flipr-text); }
+    .flipr-fee-toggle { display: flex; flex-wrap: wrap; gap: 6px 10px; font-size: 11px; color: var(--flipr-label); margin-bottom: 8px; }
+    .flipr-fee-toggle label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+    .flipr-hint { color: var(--flipr-faint); font-size: 10px; margin: 2px 0 8px; }
+    /* "?" help chips: the panel keeps one short line per control; the full
+       explanation opens in one shared card (#flipr-help) on tap. A chip sits
+       BESIDE a checkbox label, never inside it, so tapping it can't toggle the box. */
+    .flipr-opt { display: flex; align-items: center; gap: 4px; }
+    .flipr-opt .flipr-checkbox-row { flex: 1; min-width: 0; }
+    .flipr-q { display: inline-flex; align-items: center; justify-content: center;
+      width: 14px; height: 14px; margin-left: 5px; border-radius: 50%; flex: 0 0 auto;
+      background: #34557a; color: #fff; font-size: 9px; font-weight: bold; font-style: normal;
+      text-transform: none; letter-spacing: 0; cursor: pointer; user-select: none;
+      vertical-align: middle; }
+    .flipr-q:hover { background: #2f6fbf; }
+    .flipr-q.flipr-q-on { background: #6fa8dc; color: #1a1a1a; }
+    #flipr-help { position: fixed; z-index: 1000001; display: none; width: 250px;
+      max-height: 70vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain; background: #333; color: #ddd; border: 1px solid #111;
+      border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,0.7); padding: 0 12px 12px;
+      font-size: 11px; line-height: 1.45; box-sizing: border-box; }
+    #flipr-help.flipr-open { display: block; }
+    #flipr-help h4 { position: sticky; top: 0; background: #333; z-index: 1;
+      margin: 0 -12px 5px; padding: 10px 12px 6px; font-size: 11px; color: #6fa8dc;
+      text-transform: uppercase; letter-spacing: 0.03em;
+      display: flex; justify-content: space-between; align-items: center; }
+    #flipr-help .flipr-help-close { cursor: pointer; color: #999; font-size: 20px; line-height: 1;
+      padding: 0 4px; margin: -4px -4px -4px 8px; }
+    #flipr-help .flipr-help-close:hover { color: #fff; }
+    #flipr-help p { margin: 0 0 6px; }
+    #flipr-help p:last-child { margin-bottom: 0; }
+    .flipr-debug-textarea { width: 100%; height: 90px; margin-top: 6px; background: var(--flipr-sunken); color: var(--flipr-text);
+      border: 1px solid var(--flipr-input-border); border-radius: var(--flipr-r-sm); font-size: 10px; padding: 6px; box-sizing: border-box; }
+    .flipr-tabs { display: flex; gap: 4px; margin-bottom: 16px; }
+    .flipr-tab-btn { flex: 1; background: var(--flipr-surface); color: var(--flipr-dim); border: 1px solid var(--flipr-border); border-radius: var(--flipr-r-sm);
+      height: 26px; cursor: pointer; font: inherit; font-size: 11px; }
+    .flipr-tab-btn:hover { background: var(--flipr-surface-2); color: var(--flipr-text); }
+    .flipr-tab-btn.flipr-tab-active { background: var(--flipr-btn); color: var(--flipr-accent); border-color: var(--flipr-accent); }
+    #flipr-tax-popover { position: fixed; z-index: 1000000; background: var(--flipr-bg); color: var(--flipr-text);
+      border: 1px solid var(--flipr-border); border-left: 3px solid var(--flipr-profit); border-radius: var(--flipr-r-lg);
+      padding: 8px 26px 8px 10px; font: 12px/1.5 -apple-system, Segoe UI, Roboto, sans-serif; max-width: 220px;
+      box-shadow: var(--flipr-shadow); }
+    #flipr-tax-popover .flipr-tax-orig { color: var(--flipr-dim); font-size: 11px; }
+    #flipr-tax-popover .flipr-tax-net b { color: var(--flipr-profit); }
+    #flipr-tax-popover .flipr-tax-copy { margin-top: 6px; }
+    #flipr-tax-popover .flipr-tax-close { position: absolute; top: 3px; right: 7px; color: var(--flipr-dim);
+      cursor: pointer; font-size: 14px; line-height: 1; }
+    #flipr-tax-popover .flipr-tax-close:hover { color: var(--flipr-text); }
+    /* ----------------------------------------------------------------------
+       A3 - restrained micro-interactions. Short (140-160ms) ease-out fades on
+       interactive chrome only (buttons, tabs, grip, remove-x, meta-hover, close
+       glyphs) + a subtle toast slide-in. No layout/collapse animation (the puck
+       swap is display:none and would risk the resized-ellipse bug). All of it is
+       switched off under prefers-reduced-motion for PDA / accessibility. */
+    .flipr-btn, .flipr-tab-btn, .flipr-x, #flipr-dock-btn, .flipr-holding-meta,
+    #flipr-resize, .flipr-toast-close, #flipr-tax-popover .flipr-tax-close {
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease; }
+    @keyframes flipr-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+    .flipr-toast { animation: flipr-toast-in 160ms ease-out; }
+    @media (prefers-reduced-motion: reduce) {
+      .flipr-btn, .flipr-tab-btn, .flipr-x, #flipr-dock-btn, .flipr-holding-meta,
+      #flipr-resize, .flipr-toast-close, #flipr-tax-popover .flipr-tax-close { transition: none; }
+      .flipr-toast { animation: none; }
+    }
+  `;
+  // Guarded for the same reason as the panel append below: at document-end <head> is
+  // always parsed in practice, but appending to null would throw and take the whole
+  // script down, and a style element works parented to <html> either way.
+  (document.head || document.documentElement).appendChild(style);
+
+  // FLIPR's classic look (2.53 and earlier), loaded AFTER the default stylesheet so the
+  // panel takes it when Settings > Look is ticked. Off by default.
+  // shortcut: a frozen copy of the 2.53 CSS; restyles of the default look don't flow into it.
+  const publicLookStyle = document.createElement('style');
+  publicLookStyle.id = 'flipr-public-look-css';
+  publicLookStyle.textContent = `
     #flipr-panel { position: fixed; top: 0; right: 10px; width: 300px;
       background: #2b2b2b; color: #ccc; border: 1px solid #111;
       border-radius: 8px; font-size: 12px; line-height: 1.4; z-index: 999999;
@@ -2523,11 +2931,16 @@
     .flipr-move { background: none; border: 0; padding: 0 4px; color: inherit; opacity: 0.6; cursor: pointer;
       font: inherit; font-size: 11px; line-height: 1; text-shadow: none; }
     .flipr-move:hover { opacity: 1; }
+    .flipr-foldable > h4 { cursor: pointer; user-select: none; }
+    .flipr-chev { display: inline-block; width: 1em; opacity: 0.7; }
+    .flipr-section.flipr-sec-closed > :not(h4) { display: none !important; }
+    #flipr-panel .flipr-section.flipr-sec-closed { padding-bottom: 0; }
+    #flipr-panel .flipr-section.flipr-sec-closed > h4 { margin-bottom: 0; }
     .flipr-sortlink.flipr-on { font-weight: bold; text-decoration: underline; }
     .flipr-btn.flipr-btn-danger { background: #5a2d2d; border-color: #3c1f1f; }
     .flipr-btn.flipr-btn-danger:hover { background: #6e3838; }
     .flipr-btn.flipr-btn-block { display: block; width: 100%; height: auto; padding: 7px; margin-top: 4px; }
-    #flipr-holdings { max-height: 180px; overflow-y: auto; }
+    #flipr-holdings { max-height: 180px; overflow-y: auto; overflow-x: hidden; } /* rows use margin 0 -5px; without this they force a sideways scrollbar */
     .flipr-holding { display: flex; justify-content: space-between; align-items: center;
       padding: 4px 0; border-bottom: 1px solid #3c3c3c; gap: 4px; }
     .flipr-holding:last-child { border-bottom: none; }
@@ -2780,10 +3193,8 @@
     body:not(.dark-mode) .flipr-body, body:not(.dark-mode) #flipr-holdings, body:not(.dark-mode) #flipr-help { scrollbar-color: #c4c4c4 transparent; }
     body:not(.dark-mode) .flipr-body::-webkit-scrollbar-thumb, body:not(.dark-mode) #flipr-holdings::-webkit-scrollbar-thumb, body:not(.dark-mode) #flipr-help::-webkit-scrollbar-thumb { background: #c4c4c4; border-color: #f2f2f2; }
   `;
-  // Guarded for the same reason as the panel append below: at document-end <head> is
-  // always parsed in practice, but appending to null would throw and take the whole
-  // script down, and a style element works parented to <html> either way.
-  (document.head || document.documentElement).appendChild(style);
+  (document.head || document.documentElement).appendChild(publicLookStyle);
+  publicLookStyle.disabled = true;
 
   ////////////////////////////////////////////////////////////////////////////
   ////  UI - PANEL
@@ -2930,7 +3341,35 @@
         </div>
         <div class="flipr-section" id="flipr-recent-section" data-profits-key="recent">
           <h4>Recent Sales${q('recent')}</h4>
+          <div class="flipr-row">
+            <input type="text" id="flipr-sales-search" placeholder="Filter by item name" autocomplete="off" />
+          </div>
+          <div class="flipr-row">
+            <select id="flipr-sales-market" title="Market">
+              <option value="all">All markets</option>
+              <option value="item">Item Market</option>
+              <option value="bazaar">Bazaar</option>
+              <option value="shop">Shop</option>
+              <option value="trade">Trade</option>
+              <option value="points">Points</option>
+            </select>
+            <select id="flipr-sales-result" title="Result">
+              <option value="all">All results</option>
+              <option value="profit">Profit</option>
+              <option value="loss">Loss</option>
+              <option value="nobasis">No basis</option>
+            </select>
+            <select id="flipr-sales-sort" title="Sort order">
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="profit">Top profit</option>
+              <option value="loss">Top loss</option>
+            </select>
+            <button type="button" id="flipr-sales-export" class="flipr-btn" title="Copy the sales shown below (after filters) to the clipboard as tab-separated text - paste straight into Excel or Google Sheets">Export</button>
+          </div>
+          <div id="flipr-sales-filter-summary" class="flipr-holding-meta" style="display:none;"></div>
           <div id="flipr-sales-list"></div>
+          <div id="flipr-sales-more"></div>
         </div>
         <div class="flipr-section">
           <div style="display:flex;gap:6px;" id="flipr-clear-row">
@@ -3012,6 +3451,16 @@
           <div class="flipr-hint">Q% badge and bonuses on weapons and armour.</div>
         </div>
         <div class="flipr-section">
+          <h4>Look</h4>
+          <div class="flipr-opt">
+            <label class="flipr-checkbox-row">
+              <input type="checkbox" id="flipr-public-look">
+              Classic FLIPR styling
+            </label>
+          </div>
+          <div class="flipr-hint">Switch back to the look FLIPR had before 2.54. Saved on this device.</div>
+        </div>
+        <div class="flipr-section">
           <h4>Player trades</h4>
           <div class="flipr-opt">
             <label class="flipr-checkbox-row">
@@ -3047,6 +3496,12 @@
           <div class="flipr-hint">Optional backup that keeps desktop and PDA in step. Your API key is never stored - it is sent once to confirm your Torn ID.</div>
           <div id="flipr-cloud-status" class="flipr-holding-meta"></div>
           <button class="flipr-btn flipr-btn-danger" id="flipr-cloud-delete" style="display:none;">Delete my cloud data</button>
+        </div>
+        <div class="flipr-section">
+          <h4>Mug credits</h4>
+          <div class="flipr-hint">A buy-mug takes money straight back off what you paid, so it belongs in the cost basis. The live poller only reads forward, and a mug seen before its purchase was attributed is left behind the watermark for good. This re-reads the last 48 hours, attaches sellers to purchases that lack them, and applies any mug credits it can match. It never creates lots and never moves the watermark.</div>
+          <button class="flipr-btn flipr-btn-block" id="flipr-mug-repair-btn">Rescan last 48h for mug credits</button>
+          <div id="flipr-mug-repair-status" class="flipr-holding-meta"></div>
         </div>
         <div class="flipr-section">
           <h4>Debug export${q('debug')}</h4>
@@ -3610,12 +4065,19 @@
       return;
     }
     if (statusEl) statusEl.textContent = 'Scanning...';
-    try { pollLog(); } catch (e) { log('manual Scan now: pollLog failed', e); }
+    try { pollLog(true); } catch (e) { log('manual Scan now: pollLog failed', e); }
     try { if (/\/trade\.php/i.test(location.pathname)) readTradeLog(); } catch (e) { log('manual Scan now: readTradeLog failed', e); }
     try { if (CloudSync && CloudSync.pullNow) CloudSync.pullNow(); } catch (e) { log('manual Scan now: cloud pull failed', e); }
     if (statusEl) setTimeout(() => { statusEl.textContent = 'Last scan: ' + new Date().toLocaleTimeString(); }, 50);
   });
 
+  publicLookStyle.disabled = !settings.publicLook;
+  $('#flipr-public-look').checked = settings.publicLook;
+  $('#flipr-public-look').addEventListener('change', (e) => {
+    settings.publicLook = e.target.checked;
+    saveSettings(settings);
+    publicLookStyle.disabled = !settings.publicLook;
+  });
   $('#flipr-market-tax').checked = settings.marketTaxHelper;
   $('#flipr-market-tax').addEventListener('change', (e) => {
     settings.marketTaxHelper = e.target.checked;
@@ -3636,17 +4098,6 @@
     saveSettings(settings);
     if (settings.trackTrades) scanTradeLog(); // re-read the trade currently open, if any
   });
-
-  // Trade-flow probe toggle (read-only diagnostic - see TRADE PROBE).
-  { const tp = $('#flipr-trade-probe'); if (tp) {
-    tp.checked = settings.tradeProbe;
-    tp.addEventListener('change', (e) => {
-      settings.tradeProbe = e.target.checked;
-      saveSettings(settings);
-      if (settings.tradeProbe) { lastProbeSig = ''; tradeProbeTick('toggle-on'); } // capture the current stage now
-      else probeOverlayHide();
-    });
-  } }
 
   // Add a holding by hand - for stock bought before FLIPR (or with a
   // key that had no log access), and buys it missed. Same addLot() the detectors
@@ -3815,7 +4266,7 @@
         renderApiKeySection();
         refreshStatusLine();
         setLogStatus('Checking...');
-        pollLog();
+        pollLog(true);
       });
       row.appendChild(input);
       row.appendChild(saveBtn);
@@ -3980,15 +4431,12 @@
         marketTaxHelper: settings.marketTaxHelper,
         marketQuality: settings.marketQuality,
         trackTrades: settings.trackTrades,
-        tradeProbe: settings.tradeProbe,
         activeTab: settings.activeTab,
         // Read alongside platform.viewport above: a panel reported as missing or
         // half off-screen is usually a saved spot that no longer fits the screen.
         panelPos: settings.panelPos,
         collapsedPos: settings.collapsedPos,
       },
-      // Read-only trade-probe lifecycle log (see TRADE PROBE).
-      tradeProbeLog,
       // Raw Museum-exchange / player-trade log entries (type id + data
       // shape) captured from the API log, to build auto-detection of plushies/
       // flowers -> points and completed trades. See captureLogShape.
@@ -4047,6 +4495,29 @@
 
   // One-way debug export only, no Import - there's nothing to restore since
   // settings/holdings are already edited live in this panel.
+  // Disabled while running: the pass makes an API call and mutates lots, and a
+  // second concurrent run could credit the same mug from two overlapping fetches
+  // before either had written mugRefs.
+  $('#flipr-mug-repair-btn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const status = $('#flipr-mug-repair-status');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = 'Rescanning...';
+    try {
+      await repairMugCredits((msg) => {
+        status.textContent = msg;
+      });
+    } catch (err) {
+      status.textContent = 'Failed: ' + (err && err.message ? err.message : err);
+      log('mug repair failed', err);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  });
+
   $('#flipr-debug-export-btn').addEventListener('click', () => {
     const area = $('#flipr-debug-export-area');
     area.value = JSON.stringify(buildDebugExport(), null, 2);
@@ -4134,7 +4605,10 @@
         // pushes it above cost (Market/Anonymous).
         const metaText = (fee > 0
           ? `${money(entry.unitCost)} ${costLabel} \u00B7 b/e ${money(breakeven(entry.unitCost, fee))}`
-          : `${money(entry.unitCost)} ${costLabel}`) + formatStats(entry.stats);
+          : `${money(entry.unitCost)} ${costLabel}`)
+          // Shown, not merely netted off: a silent credit looks like a hand-edited price.
+          + (entry.mugCredit > 0 ? ` \u00B7 mug -${money(entry.mugCredit)}` : '')
+          + formatStats(entry.stats);
 
         // Name and the "\u00D7N" count are separate children so ONLY the count is
         // click-to-edit - clicking the item name does nothing, matching the price
@@ -4159,6 +4633,55 @@
         const metaSpan = document.createElement('span');
         metaSpan.className = 'flipr-holding-meta';
         metaSpan.textContent = metaText;
+
+        // BREAK-EVEN GUARD. Compares what this cost against what you have actually
+        // sold it for. Judged on the fee-adjusted breakeven, not the raw cost, so
+        // an Item Market holding is measured against the money that would really
+        // reach you. Silent when there is no sale history - an unknown must never
+        // read as approval.
+        let breakEvenFlag = null;
+        // MUST be the mug-adjusted cost, not entry.unitCost. In "separate" mode an entry
+        // is a raw lot: unitCost is what you HANDED OVER and mugCredit sits beside it as
+        // a separate field. Judging the raw figure called three genuinely profitable
+        // buy-mugs a loss - Drug Packs at $4,400,000 with $5,983,069 mugged back are
+        // really $4,001,129/unit against a $4,172,000 realized sell price, a $170,871
+        // WIN shown as a $228,000 loss. That is the exact opposite of the answer, on the
+        // one feature whose entire job is to stop bad buys.
+        // In "lump" mode unitCost is already h.avgCost (net of credits) and mugCredit is
+        // absent, so the same expression is a no-op there - see getDisplayEntries.
+        const verdict = judgeBuyPrice(entry.itemName, breakeven(effectiveUnitCost(entry), fee));
+        if (verdict) {
+          const flag = document.createElement('span');
+          flag.className = 'flipr-holding-meta';
+          flag.style.color = verdict.underwater ? 'var(--flipr-neg, #e5534b)' : 'var(--flipr-pos, #6c6)';
+          flag.style.flex = '0 0 auto';
+          flag.style.marginLeft = '6px';
+          // WHOLE-LOT profit, not per-unit. A per-unit margin is the wrong headline for
+          // a row that already states its quantity: on 15 Drug Packs, "+$170,871" reads
+          // as the value of the position when the position is actually worth 15x that.
+          // The per-unit figure is still in the tooltip, since it is what compares two
+          // lots of different sizes.
+          const lotQty = Math.max(1, Number(entry.qty) || 1);
+          const lotProfit = verdict.marginPerUnit * lotQty;
+          flag.textContent = (lotProfit < 0 ? '\u25BC ' : '\u25B2 ') + money(Math.abs(lotProfit));
+
+          const effUnit = effectiveUnitCost(entry);
+          const paid = Number(entry.unitCost) * lotQty;
+          const credit = Number(entry.mugCredit) || 0;
+          flag.title =
+            `If you sold all ${lotQty} at your realized ${money(verdict.bench.unit)} each `
+            + `(${verdict.bench.qty} sold so far):\n`
+            + `  sell   ${money(verdict.bench.unit * lotQty)}\n`
+            + `  paid   ${money(paid)}\n`
+            + (credit > 0 ? `  mug    +${money(credit)}\n` : '')
+            + `  cost   ${money(paid - credit)}  (${money(effUnit)} per unit)\n`
+            + `  ------\n`
+            + `  ${lotProfit < 0 ? 'LOSS' : 'PROFIT'}  ${money(Math.abs(lotProfit))}`
+            + `  (${money(Math.abs(verdict.marginPerUnit))} per unit)\n\n`
+            + 'Your actual sale price will vary; this uses what you have really been paid.'
+            + (verdict.bench.thin ? '\nThin sample - based on a single sale.' : '');
+          breakEvenFlag = flag;
+        }
 
         // Click the price to correct it. The X deletes the row outright, which is a
         // blunt instrument when all that is wrong is the number.
@@ -4207,6 +4730,7 @@
 
         row.appendChild(nameSpan);
         row.appendChild(metaSpan);
+        if (breakEvenFlag) row.appendChild(breakEvenFlag);
         row.appendChild(sellBtn);
         row.appendChild(ptsBtn);
         row.appendChild(delBtn);
@@ -4497,6 +5021,103 @@
   }
   applyProfitsOrder();
 
+  // Recent Sales filter: narrow by item name and page through matches. State is
+  // ephemeral (resets on reload) and the input lives in the static template -
+  // outside the rebuilt list - so an auto-logged sale re-rendering the list never
+  // steals focus or wipes what is being typed.
+  $('#flipr-sales-search').addEventListener('input', (e) => {
+    salesQuery = e.target.value;
+    salesShown = SALES_PAGE_SIZE; // a changed filter restarts at the first page
+    renderProfits();
+  });
+  $('#flipr-sales-market').addEventListener('change', (e) => { salesMarket = e.target.value; salesShown = SALES_PAGE_SIZE; renderProfits(); });
+  $('#flipr-sales-result').addEventListener('change', (e) => { salesResult = e.target.value; salesShown = SALES_PAGE_SIZE; renderProfits(); });
+  $('#flipr-sales-sort').addEventListener('change', (e) => { salesSort = e.target.value; salesShown = SALES_PAGE_SIZE; renderProfits(); });
+  $('#flipr-sales-export').addEventListener('click', () => {
+    // Export exactly what the filters/sort leave on screen (salesExportRows is the
+    // same array renderProfits just drew), read-only. Tab-separated, not comma: TSV
+    // pastes straight into spreadsheet cells with no text-to-columns step. Numbers
+    // stay raw (not money()-formatted) so cells remain numeric; times are ISO UTC,
+    // which is Torn City Time and sorts lexicographically.
+    const rows = salesExportRows;
+    if (!rows.length) { showToast('No sales to export'); return; }
+    const cols = ['Date (TCT)', 'Item', 'Qty', 'Market', 'Proceeds', 'Fee', 'Matched qty', 'Matched cost', 'Profit', 'Mug credit', 'Manual cost basis', 'Adjusted profit'];
+    const clean = (v) => String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' ').trim();
+    const tsDate = (ms) => { const d = new Date(ms); return isNaN(d.getTime()) ? '' : d.toISOString().replace('T', ' ').slice(0, 19); };
+    const lines = [cols.join('\t')];
+    for (const r of rows) {
+      const credit = Number(r.mugCredit) || 0;
+      // Manual cost basis only applies to no-basis sales; blank cell otherwise.
+      // Adjusted mirrors the on-screen row: proceeds - basis (+ mug) when a basis
+      // was entered, else flip profit + mug.
+      const hasManual = r.matchedQty === 0 && Number.isFinite(Number(r.manualCost));
+      const manual = hasManual ? Number(r.manualCost) : '';
+      const adjusted = hasManual ? (r.proceeds - manual + credit) : (r.profit + credit);
+      lines.push([
+        tsDate(r.ts), clean(r.itemName), r.qty, r.market, r.proceeds, r.fee,
+        r.matchedQty, r.matchedCost, r.profit, credit, manual, adjusted,
+      ].join('\t'));
+    }
+    const tsv = lines.join('\n');
+    const okMsg = `Copied ${rows.length.toLocaleString('en-US')} sale(s) - paste into a spreadsheet`;
+    const fallback = () => {
+      // Clipboard API blocked/absent (older PDA webviews): a hidden textarea +
+      // execCommand('copy') still works under the click's user gesture.
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = tsv;
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        showToast(ok ? okMsg : 'Copy failed - try again');
+      } catch (err) {
+        showToast('Copy failed - try again');
+      }
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(tsv).then(() => showToast(okMsg), fallback);
+      } else {
+        fallback();
+      }
+    } catch (err) {
+      fallback();
+    }
+  });
+
+  // Tap a Profits or Settings header to fold that section shut (player request).
+  // Remembered per device in settings.closedSections. Profits keys are the reorder
+  // keys; Settings sections are keyed by their header text.
+  for (const sec of document.querySelectorAll('#flipr-tab-profits .flipr-section, #flipr-tab-settings .flipr-section')) {
+    const h4 = sec.querySelector(':scope > h4');
+    if (!h4) continue;
+    const key = sec.getAttribute('data-profits-key') || 'set:' + h4.textContent.replace(/\?/g, '').trim().toLowerCase();
+    const chev = document.createElement('span');
+    chev.className = 'flipr-chev';
+    h4.insertBefore(chev, h4.firstChild);
+    sec.classList.add('flipr-foldable');
+    const paint = () => {
+      const closed = settings.closedSections.includes(key);
+      sec.classList.toggle('flipr-sec-closed', closed);
+      chev.textContent = closed ? '▸' : '▾';
+      h4.setAttribute('aria-expanded', String(!closed));
+    };
+    h4.addEventListener('click', (ev) => {
+      if (ev.target.closest('.flipr-q, .flipr-move')) return; // help and reorder keep their own job
+      const list = settings.closedSections.filter((k) => k !== key);
+      if (list.length === settings.closedSections.length) list.push(key);
+      settings.closedSections = list;
+      saveSettings(settings);
+      paint();
+    });
+    paint();
+  }
+
   $('#flipr-clear-recent-btn').addEventListener('click', () => {
     if (!confirm('Clear Realized Profit and Recent Sales? Profit by day, Profit by item and your holdings are kept.')) return;
     clearRecentSales();
@@ -4522,8 +5143,6 @@
     if (mq) mq.checked = settings.marketQuality;
     const tt = $('#flipr-track-trades');
     if (tt) tt.checked = settings.trackTrades;
-    const tp = $('#flipr-trade-probe');
-    if (tp) tp.checked = settings.tradeProbe;
     const dock = $('#flipr-launcher-dock');
     if (dock) dock.checked = settings.launcherMode === 'docked';
   }
@@ -5261,6 +5880,11 @@
       empty.textContent = 'No sales logged yet.';
       summaryEl.appendChild(empty);
       listEl.innerHTML = '';
+      const moreEl = $('#flipr-sales-more');
+      if (moreEl) moreEl.innerHTML = '';
+      const filtEl = $('#flipr-sales-filter-summary');
+      if (filtEl) { filtEl.style.display = 'none'; filtEl.textContent = ''; }
+      salesExportRows = []; // nothing to export once history is empty/cleared
       return;
     }
 
@@ -5304,6 +5928,76 @@
     profitRow.appendChild(profitVal);
     summaryEl.appendChild(profitRow);
 
+    // Mug income (see MUG CREDIT): sold-goods credits are added to a net line; credits
+    // still on held lots are shown but not added, since they already cut those lots' cost.
+    const mugFromLots = lots.reduce((sum, l) => sum + (l.mugCredit || 0), 0);
+    // Sales carry their own credits for buy-mugs whose goods were already sold,
+    // where no lot survives to hold one. Both count toward the same total.
+    const mugFromSales = (salesData.recent || []).reduce((sum, r) => sum + (Number(r.mugCredit) || 0), 0);
+    const mugTotal = mugFromLots + mugFromSales;
+    if (mugTotal > 0) {
+      const mugRow = document.createElement('div');
+      mugRow.className = 'flipr-holding';
+      const mugName = document.createElement('span');
+      mugName.className = 'flipr-holding-name';
+      mugName.textContent = 'Mug credits (sold)';
+      mugName.title =
+        'Money mugged back on goods you have ALREADY SOLD. Those sales booked their profit '
+        + 'against the cost known at the time, so the mug never reached the figure - this line '
+        + 'puts it back.\n\n'
+        + 'Credits on goods you STILL HOLD are deliberately not counted here: they already cut '
+        + 'the cost basis of those items, so they reach profit on their own when you sell. '
+        + 'Counting both would be the same money twice.';
+      const mugVal = document.createElement('span');
+      mugVal.className = 'flipr-holding-meta';
+      mugVal.style.color = 'var(--flipr-pos, #6c6)';
+      mugVal.textContent = '+' + money(mugFromSales);
+      mugRow.appendChild(mugName);
+      mugRow.appendChild(mugVal);
+      summaryEl.appendChild(mugRow);
+
+      const netRow = document.createElement('div');
+      netRow.className = 'flipr-holding';
+      const netName = document.createElement('span');
+      netName.className = 'flipr-holding-name';
+      netName.textContent = 'Net incl. mugs';
+      // ONLY the sale-side credits. Adding mugFromLots here counted the same money
+      // TWICE: a credit on a lot you still hold has ALREADY cut that lot's cost basis, so it
+      // reaches profit again when you sell. Held-lot credits get their own line below instead.
+      const netTotal = shownRealized + mugFromSales;
+      const netVal = document.createElement('span');
+      netVal.className = 'flipr-holding-meta';
+      netVal.style.color = netTotal >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
+      netVal.style.fontWeight = 'bold';
+      netVal.textContent = (netTotal >= 0 ? '+' : '') + money(netTotal);
+      netRow.appendChild(netName);
+      netRow.appendChild(netVal);
+      summaryEl.appendChild(netRow);
+
+      // Held-lot credits, reported but NOT summed. This is money already in your pocket
+      // whose benefit has not reached realized profit yet, because the goods it belongs
+      // to are still on the shelf. Showing it stops the (correct) smaller headline from
+      // looking like the mugs went missing.
+      if (mugFromLots > 0) {
+        const pendRow = document.createElement('div');
+        pendRow.className = 'flipr-holding';
+        const pendName = document.createElement('span');
+        pendName.className = 'flipr-holding-name';
+        pendName.textContent = 'Mug credits (unsold)';
+        pendName.title =
+          'Mugged money applied to goods you still hold. It has already reduced their cost '
+          + 'basis, so it turns into profit when those items sell. Not added above, because '
+          + 'that would count it twice.';
+        const pendVal = document.createElement('span');
+        pendVal.className = 'flipr-holding-meta';
+        pendVal.style.color = '#8a8';
+        pendVal.textContent = money(mugFromLots) + ' in basis';
+        pendRow.appendChild(pendName);
+        pendRow.appendChild(pendVal);
+        summaryEl.appendChild(pendRow);
+      }
+    }
+
     // Supporting context lines. `since` uses firstTs so it reads as a real window.
     // A hand-entered basis counts as a known cost here too, so the same sales that
     // joined the headline above move from the no-cost bucket into the known-cost one
@@ -5339,12 +6033,56 @@
       summaryEl.appendChild(div);
     }
 
-    // Recent sales, newest first.
+    // Recent sales, filtered by item name / market / result, then sorted.
     listEl.innerHTML = '';
-    // Draw only the newest few: the totals above already account for every sale, and
-    // rendering hundreds of rows was the main cause of the panel getting slow.
-    const sorted = [...salesData.recent].sort((a, b) => b.ts - a.ts).slice(0, SALES_ROWS_SHOWN);
-    for (const rec of sorted) {
+    const q = salesQuery.trim().toLowerCase();
+    const DOT = String.fromCharCode(0xB7);
+    const POS = 'var(--flipr-pos, #6c6)', NEG = 'var(--flipr-neg, #e66)';
+    // Adjusted profit a row shows: flip profit + mug credit, and on a no-basis sale
+    // any hand-entered cost basis as proceeds - cost. Display-only: the frozen
+    // lifetime totals never include it.
+    const manualAdj = (r) => {
+      if (r.matchedQty > 0) return 0;
+      const c = Number(r.manualCost);
+      return Number.isFinite(c) ? (Number(r.proceeds) || 0) - c : 0;
+    };
+    const adj = (r) => r.profit + (Number(r.mugCredit) || 0) + manualAdj(r);
+    const matches = salesData.recent.filter((r) => {
+      if (q && !String(r.itemName || '').toLowerCase().includes(q)) return false;
+      if (salesMarket !== 'all' && r.market !== salesMarket) return false;
+      // Profit / loss / no basis partition the list, so nothing hides from all three.
+      if (salesResult === 'profit' && !(r.matchedQty > 0 && adj(r) >= 0)) return false;
+      if (salesResult === 'loss' && !(r.matchedQty > 0 && adj(r) < 0)) return false;
+      if (salesResult === 'nobasis' && r.matchedQty > 0) return false;
+      return true;
+    });
+    matches.sort((a, b) => {
+      if (salesSort === 'oldest') return a.ts - b.ts;
+      if (salesSort === 'profit') return adj(b) - adj(a);
+      if (salesSort === 'loss') return adj(a) - adj(b);
+      return b.ts - a.ts; // newest (default)
+    });
+    salesExportRows = matches; // snapshot exactly the view on screen, for the Export button
+
+    // Filtered P&L line whenever a narrowing filter is on (sort alone is not a filter).
+    const filtering = !!q || salesMarket !== 'all' || salesResult !== 'all';
+    const filtEl = $('#flipr-sales-filter-summary');
+    if (filtEl) {
+      if (filtering) {
+        const net = matches.reduce((sum, r) => sum + adj(r), 0);
+        filtEl.style.display = '';
+        filtEl.style.color = net >= 0 ? POS : NEG;
+        filtEl.textContent = `${matches.length.toLocaleString('en-US')} sale(s) matching ${DOT} net ${net >= 0 ? '+' : ''}${money(net)}`;
+      } else {
+        filtEl.style.display = 'none';
+        filtEl.textContent = '';
+      }
+    }
+
+    // Draw a page at a time: rendering hundreds of rows was the main cause of the
+    // panel getting slow. "Show more" pages through the rest on demand.
+    const page = matches.slice(0, salesShown);
+    for (const rec of page) {
       const row = document.createElement('div');
       row.className = 'flipr-holding';
 
@@ -5354,45 +6092,75 @@
       const metaSpan = document.createElement('span');
       metaSpan.className = 'flipr-holding-meta';
       let metaText;
-      const DOT = String.fromCharCode(0xB7);
+      // A mug credit assigned to this sale: a buy-mug on goods already sold has no
+      // lot left to attach to, so it rides on the sale row instead.
+      const saleMug = Number(rec.mugCredit) || 0;
       const noBasis = rec.matchedQty === 0;
       const manualCost = noBasis ? Number(rec.manualCost) : NaN;
       const hasManualCost = Number.isFinite(manualCost);
-      const adjProfit = hasManualCost ? (rec.proceeds - manualCost) : rec.profit;
+      const adjProfit = adj(rec);
+      metaSpan.style.cursor = 'pointer';
       if (noBasis) {
-        metaSpan.style.cursor = 'pointer';
         metaSpan.title = 'Click to set what this cost you';
         metaSpan.addEventListener('click', () => startManualCostEdit(metaSpan, rec));
+      } else {
+        metaSpan.title = (saleMug ? `Flip result ${money(rec.profit)}, mug credit ${money(saleMug)}.\n` : '')
+          + 'Click to set the mug you took off this seller, for a buy-mug whose goods are already sold.';
+        metaSpan.addEventListener('click', () => startSaleMugEdit(metaSpan, rec));
       }
       if (rec.matchedQty > 0) {
-        const sign = rec.profit >= 0 ? '+' : '';
-        metaSpan.style.color = rec.profit >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
+        const sign = adjProfit >= 0 ? '+' : '';
+        metaSpan.style.color = adjProfit >= 0 ? POS : NEG;
         const partial = rec.matchedQty < rec.qty ? ` (${rec.matchedQty}/${rec.qty})` : '';
-        metaText = `${sign}${money(rec.profit)}${partial}${formatStats(rec.stats)}`;
+        metaText = `${sign}${money(adjProfit)}${partial}`
+          + (saleMug ? ` ${DOT} mug +${money(saleMug)}` : '')
+          + formatStats(rec.stats);
       } else if (hasManualCost) {
         const sign = adjProfit >= 0 ? '+' : '';
-        metaSpan.style.color = adjProfit >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
-        metaText = `${sign}${money(adjProfit)} ${DOT} basis ${money(manualCost)}${formatStats(rec.stats)}`;
+        metaSpan.style.color = adjProfit >= 0 ? POS : NEG;
+        metaText = `${sign}${money(adjProfit)} ${DOT} basis ${money(manualCost)}`
+          + (saleMug ? ` ${DOT} mug +${money(saleMug)}` : '')
+          + formatStats(rec.stats);
       } else {
-        metaText = `${money(rec.proceeds)} \u00B7 no basis`;
+        metaText = `${money(rec.proceeds)} ${DOT} no basis`;
       }
       metaSpan.textContent = metaText;
 
       nameSpan.textContent = `${rec.itemName} \u00D7${rec.qty}`;
-      // Full untruncated detail on hover (same idea as renderHoldings): the name
-      // column clips long names, so the title carries name, qty and the profit line.
-      nameSpan.title = `${rec.itemName} \u00D7${rec.qty} \u00B7 ${metaText}`;
+      // Full untruncated detail on hover: the name column clips long names.
+      nameSpan.title = `${rec.itemName} \u00D7${rec.qty} ${DOT} ${metaText}`;
 
       row.appendChild(nameSpan);
       row.appendChild(metaSpan);
       // Delete/reverse this sale (undo via toast).
       const delBtn = document.createElement('span');
       delBtn.className = 'flipr-sale-del';
-      delBtn.textContent = '✕';
+      delBtn.textContent = '\u2715';
       delBtn.title = 'Delete this sale (returns the items to Holdings; undo from the toast)';
       delBtn.addEventListener('click', (e) => { e.stopPropagation(); reverseSale(rec); });
       row.appendChild(delBtn);
       listEl.appendChild(row);
+    }
+
+    // Pager footer: "Show more" while matches remain, or a note when a filter matches nothing.
+    const moreEl = $('#flipr-sales-more');
+    if (moreEl) {
+      moreEl.innerHTML = '';
+      if (matches.length > page.length) {
+        const more = document.createElement('button');
+        more.className = 'flipr-btn flipr-btn-block';
+        more.textContent = `Show more (${page.length.toLocaleString('en-US')} of ${matches.length.toLocaleString('en-US')})`;
+        more.addEventListener('click', () => {
+          salesShown += SALES_PAGE_SIZE;
+          renderProfits();
+        });
+        moreEl.appendChild(more);
+      } else if (!matches.length && filtering) {
+        const none = document.createElement('div');
+        none.className = 'flipr-hint';
+        none.textContent = 'No sales match that filter.';
+        moreEl.appendChild(none);
+      }
     }
   }
 
@@ -5416,6 +6184,7 @@
     refreshStatusLine();
   }
   migrateLegacyPointsLots();
+  seedSellBench();
   migrateMuseumDisposalsToPoints();
   renderAll();
 
@@ -5499,41 +6268,52 @@
   // The 1.2.0.31-.35 version only had the first direction AND expired tickets after
   // 20s - shorter than Torn's points-log publish lag (~26s observed), so the late
   // API poll missed the ticket and stored a second copy (reported: points buys 2x).
-  // TICKET_TTL_MS below is now well past that lag, and the second direction covers
+  // Tickets now match on purchase time instead of expiring (see TICKET_MATCH_MS), and the second direction covers
   // the rarer "API stored first" case. Same-source repeats are handled separately:
   // dom re-render/echo bursts by recentlyLoggedDomFingerprints below, API re-polls
   // by the processedLogIds ledger (see processLogEntries).
-  const TICKET_TTL_MS = 150000; // 2.5 min - must comfortably exceed Torn's log publish lag
+  // A ticket holds the PURCHASE time (ms), not an expiry. The other path consumes it
+  // only when its own purchase time is within TICKET_MATCH_MS, so a scan run hours
+  // later (PDA manual mode, a hidden tab) still finds the ticket. A wall-clock expiry
+  // used to drop it after 2.5 min and the late API entry stored a second lot.
+  // The window also absorbs a PC clock that is a few minutes off Torn's.
+  const TICKET_MATCH_MS = 15 * 60 * 1000;
+  const TICKET_KEEP_MS = 7 * 24 * 60 * 60 * 1000; // longer than any poll catch-up gap
 
   function pruneTicketSide(side) {
-    const now = Date.now();
+    const cutoff = Date.now() - TICKET_KEEP_MS;
     for (const k of Object.keys(side)) {
-      const kept = side[k].filter((exp) => exp > now);
+      const kept = side[k].filter((at) => at > cutoff);
       if (kept.length) side[k] = kept;
       else delete side[k];
     }
   }
 
-  // Push one ticket of `kind` ('dom' | 'api') for this fingerprint.
-  function pushTicket(kind, fingerprint) {
+  // Push one ticket of `kind` ('dom' | 'api') for this fingerprint, bought at atMs.
+  function pushTicket(kind, fingerprint, atMs) {
     const t = loadTickets();
     pruneTicketSide(t.dom);
     pruneTicketSide(t.api);
     const side = t[kind];
-    (side[fingerprint] = side[fingerprint] || []).push(Date.now() + TICKET_TTL_MS);
+    (side[fingerprint] = side[fingerprint] || []).push(atMs);
     saveTickets(t);
   }
 
-  // Consume one ticket of `kind` for this fingerprint if any exist. Returns true
-  // when it consumed one - meaning the OTHER path already stored this exact
-  // purchase, so the caller must NOT store it again.
-  function consumeTicket(kind, fingerprint) {
+  // Consume the closest-in-time ticket of `kind` for this fingerprint bought within
+  // TICKET_MATCH_MS of atMs. Returns true when it consumed one - meaning the OTHER
+  // path already stored this exact purchase, so the caller must NOT store it again.
+  function consumeTicket(kind, fingerprint, atMs) {
     const t = loadTickets();
     pruneTicketSide(t.dom);
     pruneTicketSide(t.api);
-    const arr = t[kind][fingerprint];
-    if (!arr || !arr.length) { saveTickets(t); return false; }
-    arr.shift();
+    const arr = t[kind][fingerprint] || [];
+    let best = -1;
+    for (let i = 0; i < arr.length; i++) {
+      const d = Math.abs(arr[i] - atMs);
+      if (d <= TICKET_MATCH_MS && (best < 0 || d < Math.abs(arr[best] - atMs))) best = i;
+    }
+    if (best < 0) { saveTickets(t); return false; }
+    arr.splice(best, 1);
     if (!arr.length) delete t[kind][fingerprint];
     saveTickets(t);
     return true;
@@ -5578,7 +6358,9 @@
     }
   }
 
-  function logPurchaseIfNew(itemName, qty, unitCost, source, stats, uid) {
+  // atMs: when the purchase happened (the log entry's time on the API path; now for
+  // an on-page sighting). Tickets are matched on it - see consumeTicket.
+  function logPurchaseIfNew(itemName, qty, unitCost, source, stats, uid, seller, atMs) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     unitCost = Number(unitCost);
@@ -5586,20 +6368,24 @@
 
     const fingerprint = `${normalize(itemName)}|${qty}|${Math.round(qty * unitCost)}`;
     const isApiPollFallback = String(source || '').startsWith('api-log');
+    const boughtAt = Number(atMs) || Date.now();
 
     if (isApiPollFallback) {
       // API poll (idempotent per log-entry id upstream in processLogEntries).
       // Reconcile against the instant on-page scan: if the page already stored this
       // purchase, consume its dom ticket and skip; otherwise store, and leave an
       // api ticket so a later on-page sighting of the same purchase defers to us.
-      if (!importCutoffMs && consumeTicket('dom', fingerprint)) {
+      if (!importCutoffMs && consumeTicket('dom', fingerprint, boughtAt)) {
         log('duplicate suppressed (API poll re-saw a purchase the page already stored)', fingerprint);
         // The DOM scan that stored it had no uid; the API does. Back-fill it so a
         // future sale can still match this copy exactly (see annotateLotUid).
         annotateLotUid(itemName, unitCost, uid);
+        // Same for the seller: only the API entry has it, and a mug can't credit a lot without one.
+        const attributed = annotateLotSeller(itemName, unitCost, seller);
+        if (attributed) retryPendingMugs();
         return;
       }
-      if (!importCutoffMs) pushTicket('api', fingerprint);
+      if (!importCutoffMs) pushTicket('api', fingerprint, boughtAt);
     } else {
       // Instant on-page scan - the primary, instant writer. First collapse the
       // burst of repeat sightings one real purchase fires (React re-renders, echoes)
@@ -5615,11 +6401,11 @@
       // (rare - it usually lags the page), consume its api ticket and skip;
       // otherwise store instantly and leave a dom ticket so the API poll defers to
       // us when it finally sees the entry, even a couple of minutes later.
-      if (consumeTicket('api', fingerprint)) {
+      if (consumeTicket('api', fingerprint, boughtAt)) {
         log('duplicate suppressed (page re-saw a purchase the API poll already stored)', fingerprint);
         return;
       }
-      pushTicket('dom', fingerprint);
+      pushTicket('dom', fingerprint, boughtAt);
     }
 
     // Points get spent, not resold like flip inventory - tracked as a
@@ -5637,11 +6423,16 @@
     // confirmation - so if none came through with this purchase, use what was
     // captured when the card's Buy was clicked (see captureWeaponStatsFromClick).
     stats = attachPendingWeaponStats(itemName, stats);
-    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid);
+    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid, seller);
     if (lotEntry) {
       log('auto-logged purchase via', source, lotEntry);
       renderAll();
-      showToast(`FLIPR logged: ${qty}\u00D7 ${itemName} @ ${money(unitCost)}${formatStats(lotEntry.stats)}`, () => undoLotQty(lotEntry.id, qty));
+      // BREAK-EVEN GUARD: the toast is the last cheap moment to undo, so the verdict rides on it.
+      const verdict = judgeBuyPrice(itemName, breakeven(unitCost, currentFee()));
+      const warn = verdict && verdict.underwater
+        ? ` \u00B7 ABOVE your ${money(verdict.bench.unit)} sell price by ${money(-verdict.marginPerUnit)}/unit`
+        : '';
+      showToast(`FLIPR logged: ${qty}\u00D7 ${itemName} @ ${money(unitCost)}${formatStats(lotEntry.stats)}${warn}`, () => undoLotQty(lotEntry.id, qty));
     }
   }
 
@@ -6500,12 +7291,8 @@ yasukuni sword|65|70|49|54
   // grow without bound; only IDs matter, not order.
   let processedTrades = loadProcessedTrades();
   function loadProcessedTrades() {
-    try {
-      const a = JSON.parse(Store.get(PROCESSED_TRADES_KEY, '[]'));
-      return Array.isArray(a) ? a.map(String) : [];
-    } catch (e) {
-      return [];
-    }
+    const a = readJSON(PROCESSED_TRADES_KEY, []);
+    return Array.isArray(a) ? a.map(String) : [];
   }
   function isTradeProcessed(id) {
     return processedTrades.includes(String(id));
@@ -6515,12 +7302,7 @@ yasukuni sword|65|70|49|54
     if (processedTrades.includes(id)) return;
     processedTrades.push(id);
     if (processedTrades.length > 500) processedTrades = processedTrades.slice(-500);
-    try {
-      Store.set(PROCESSED_TRADES_KEY, JSON.stringify(processedTrades));
-      cloudTouch();
-    } catch (e) {
-      log('markTradeProcessed save failed', e);
-    }
+    writeJSON(PROCESSED_TRADES_KEY, processedTrades);
   }
 
   // Who am I. Read straight off the page (works on every Torn page, no API call):
@@ -6778,8 +7560,12 @@ yasukuni sword|65|70|49|54
       recordTradeAttempt(tradeId, 'recorded-buy', { item: it.name, qty: it.qty });
       if (lotEntry) {
         renderAll();
+        const verdict = judgeBuyPrice(it.name, breakeven(unitCost, currentFee()));
+        const warn = verdict && verdict.underwater
+          ? ` \u00B7 ABOVE your ${money(verdict.bench.unit)} sell price by ${money(-verdict.marginPerUnit)}/unit`
+          : '';
         showToast(
-          `FLIPR logged trade buy: ${it.qty}\\u00D7 ${it.name} @ ${money(unitCost)}`,
+          `FLIPR logged trade buy: ${it.qty}\u00D7 ${it.name} @ ${money(unitCost)}${warn}`,
           () => undoLotQty(lotEntry.id, it.qty)
         );
       }
@@ -6848,283 +7634,6 @@ yasukuni sword|65|70|49|54
     }, 700);
   }
 
-  ////////////////////////////////////////////////////////////////////////////
-  ////  TRADE PROBE  [read-only diagnostic]
-  ////////////////////////////////////////////////////////////////////////////
-  //
-  // A read-only fingerprint of the live player-trade flow, for debugging the trade
-  // recorder (the trade-decline / fires-before-acceptance bug). On each trade-page
-  // event it snapshots the visible stage headings and buttons, the key selectors
-  // (.trade-cont / .user.left / .user.right / the "accepted" line), the trade-ish
-  // container classes, a short text snippet, and a structure dump of each column.
-  // A signature de-dupe collapses React re-render churn to one entry per genuine
-  // stage change. Output goes three ways at once: a draggable overlay you can watch
-  // during a real trade (works on PDA), green [FLIPR-PROBE] console lines, and the
-  // `tradeProbeLog` ring buffer in the debug export. Strictly read-only - it only
-  // reads your own trade page and never clicks, fills, or submits anything.
-
-  const tradeProbeLog = [];
-  const TRADE_PROBE_LIMIT = 40;
-  let lastProbeSig = '';
-
-  // Clean any page text for the probe: drop non-ASCII (PDA-safe export), collapse
-  // whitespace, and cap the length so one snippet can't bloat the ring buffer.
-  function probeClean(s, cap) {
-    let t = String(s == null ? '' : s).replace(/[^\x20-\x7E]+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (cap && t.length > cap) t = t.slice(0, cap) + '...';
-    return t;
-  }
-
-  // Ground-truth structure of a trade column: tag.class = ownText for each element,
-  // depth-first and node-capped. This is the one thing the stage snapshot can't infer -
-  // the exact nesting that the reader walks (where the name lives, whether item values
-  // sit inside .name) - so when the reader fix misses an edge, this dump shows the real
-  // DOM with no extra round trip. Read-only; never touches the page.
-  function probeStructDump(root, cap) {
-    const out = [];
-    const max = cap || 70;
-    const walk = (el, depth) => {
-      if (!el || out.length >= max || depth > 6) return;
-      const tag = (el.tagName || '').toLowerCase();
-      let cls = el.className;
-      if (cls && typeof cls !== 'string' && cls.baseVal != null) cls = cls.baseVal; // SVG className is an object
-      cls = probeClean(cls, 60).replace(/\s+/g, '.');
-      let own = '';
-      for (const n of el.childNodes) if (n.nodeType === 3) own += n.nodeValue;
-      own = probeClean(own, 50);
-      out.push('  '.repeat(Math.min(depth, 6)) + tag + (cls ? '.' + cls : '') + (own ? ' = ' + own : ''));
-      for (const c of el.children) walk(c, depth + 1);
-    };
-    try { walk(root, 0); } catch (e) { out.push('ERR ' + probeClean((e && e.message) || e, 60)); }
-    return out.join('\n');
-  }
-
-  // The step name as Torn carries it, from the hash or the query (either can hold it).
-  function probeStep() {
-    const q = location.hash + '&' + location.search;
-    const m = q.match(/[?&#]step=([a-z0-9_]+)/i);
-    return m ? m[1].toLowerCase() : '';
-  }
-
-  // Build a read-only fingerprint of the current trade page and, if it is a new
-  // stage, push it to the ring buffer + console and refresh the overlay.
-  function captureTradeStage(trigger) {
-    if (!settings.tradeProbe) { probeOverlayHide(); return; }
-    if (!/\/trade\.php/i.test(location.pathname)) { probeOverlayHide(); return; }
-    let snap;
-    try {
-      const cont = document.querySelector('.trade-cont');
-      const bodyText = document.body ? document.body.textContent || '' : '';
-      // Sample EVERY distinct trade-ish container class, not just .trade-cont, so a
-      // renamed or mobile live-trade container surfaces here instead of as a silent
-      // miss (the exact failure the completed-trade reader can hit).
-      const classSet = new Set();
-      Array.from(document.querySelectorAll('[class*="trade" i], [class*="Trade"]'))
-        .slice(0, 40)
-        .forEach((el) => { const c = probeClean(el.className || el.tagName, 60); if (c) classSet.add(c); });
-      // The stage wording: headings and action buttons in the trade region tell the
-      // initiate / add-items / confirm / accepted stages apart.
-      const scope = cont || document.querySelector('#mainContainer') || document.body;
-      const headings = [];
-      if (scope) {
-        Array.from(scope.querySelectorAll('h2,h3,h4,h5,.title-black,.title,button,input[type="button"],input[type="submit"],a.torn-btn'))
-          .slice(0, 30)
-          .forEach((el) => {
-            const t = probeClean(el.value || el.textContent, 40);
-            if (t && headings.indexOf(t) === -1) headings.push(t);
-          });
-      }
-      snap = {
-        t: new Date().toISOString(),
-        trigger: trigger || '',
-        href: probeClean(location.pathname + location.search + location.hash, 160),
-        step: probeStep(),
-        tradeId: currentTradeId() || '',
-        sel: {
-          tradeCont: !!cont,
-          userLeft: !!document.querySelector('.user.left'),
-          userRight: !!document.querySelector('.user.right'),
-          acceptedLine: /the trade was accepted by/i.test(bodyText)
-        },
-        classes: Array.from(classSet).slice(0, 10),
-        headings: headings.slice(0, 14),
-        snippet: probeClean(cont ? cont.textContent : (scope ? scope.textContent : ''), 500)
-      };
-      // When both columns exist, attach their exact structure so the reader can be
-      // matched to the real DOM, not guessed. These don't feed the stage signature -
-      // they ride along on whichever stage snapshot gets recorded.
-      const L = document.querySelector('.user.left');
-      const R = document.querySelector('.user.right');
-      if (L) snap.leftStruct = probeStructDump(L, 80);
-      if (R) snap.rightStruct = probeStructDump(R, 80);
-    } catch (e) {
-      snap = { t: new Date().toISOString(), trigger: trigger || '', error: probeClean((e && e.message) || e, 120) };
-    }
-    // Only a change in step / ID / selectors / stage headings is a NEW stage. A bare
-    // re-render keeps the same signature and just refreshes the overlay timestamp.
-    const sig = [snap.step, snap.tradeId, JSON.stringify(snap.sel || {}), (snap.headings || []).join('|'), snap.error || ''].join('~');
-    const isNew = sig !== lastProbeSig;
-    if (isNew) {
-      lastProbeSig = sig;
-      tradeProbeLog.push(snap);
-      if (tradeProbeLog.length > TRADE_PROBE_LIMIT) tradeProbeLog.splice(0, tradeProbeLog.length - TRADE_PROBE_LIMIT);
-      try {
-        const s = snap.sel || {};
-        console.log('%c[FLIPR-PROBE] ' + (snap.step || '(no step)') + (snap.tradeId ? ' #' + snap.tradeId : '') +
-          ' | cont:' + !!s.tradeCont + ' L:' + !!s.userLeft + ' R:' + !!s.userRight + ' accepted:' + !!s.acceptedLine +
-          (snap.headings && snap.headings.length ? ' | ' + snap.headings.join(' / ') : ''),
-          'color:#19c37d;font-weight:bold', snap);
-      } catch (e) { /* console may be unavailable in the sandbox */ }
-    }
-    probeOverlayRender(snap, isNew);
-  }
-
-  // The observer/hashchange that drives scanTradeLog also drives the probe - one
-  // extra call, no new observer. The signature de-dupe keeps the flood of trade.php
-  // mutations down to one entry per genuine stage change.
-  function tradeProbeTick(trigger) {
-    if (!settings.tradeProbe) return;
-    try { captureTradeStage(trigger); } catch (e) { /* diagnostics must never break the page */ }
-  }
-
-  // rAF-coalesced tick for the mutation flood; hashchange/popstate/init call
-  // tradeProbeTick directly. Keeps the probe light under trade.php re-renders.
-  let probeTickQueued = false;
-  function tradeProbeTickRAF(trigger) {
-    if (!settings.tradeProbe) return;
-    if (probeTickQueued) return;
-    probeTickQueued = true;
-    const run = () => { probeTickQueued = false; tradeProbeTick(trigger); };
-    try { requestAnimationFrame(run); } catch (e) { setTimeout(run, 60); }
-  }
-
-  // ---- Probe overlay -----------------------------------------------------------
-  // A small, isolated, draggable readout so a PDA user (no console) can watch the
-  // stages change during a live trade and Copy the full log out. Its own id/inline
-  // styles - it borrows nothing from the main panel's design system.
-  let probeOverlayEl = null;
-  function probeFallbackCopy(text, done) {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'; ta.style.left = '-9999px';
-      document.body.appendChild(ta); ta.focus(); ta.select();
-      document.execCommand('copy'); document.body.removeChild(ta);
-      if (done) done();
-    } catch (e) { try { showToast('FLIPR: copy failed - use Copy debug export instead'); } catch (e2) {} }
-  }
-  function probeEsc(s) {
-    return String(s == null ? '' : s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-  }
-  function probeOverlayEnsure() {
-    if (probeOverlayEl && document.body && document.body.contains(probeOverlayEl)) return probeOverlayEl;
-    if (!document.body) return null;
-    const el = document.createElement('div');
-    el.id = 'flipr-trade-probe-overlay';
-    el.style.cssText = [
-      'position:fixed', 'right:8px', 'bottom:8px', 'z-index:2147483646',
-      'width:300px', 'max-width:92vw', 'max-height:62vh', 'overflow:auto',
-      'background:#14171c', 'color:#d8dde4', 'border:1px solid #2a2f37',
-      'border-radius:10px', 'box-shadow:0 6px 24px rgba(0,0,0,.45)',
-      'font:11px/1.45 ui-monospace,Menlo,Consolas,monospace', 'padding:8px 9px'
-    ].join(';');
-    const btnCss = 'font:11px monospace;cursor:pointer;background:#232a33;color:#d8dde4;border:1px solid #39414c;border-radius:5px;padding:1px 7px';
-    el.innerHTML =
-      '<div id="flipr-tp-head" style="display:flex;align-items:center;justify-content:space-between;cursor:move;margin:-2px 0 6px;gap:6px">' +
-        '<strong style="color:#19c37d">FLIPR trade probe</strong>' +
-        '<span style="white-space:nowrap"><button id="flipr-tp-copy" style="' + btnCss + ';margin-right:4px">Copy</button>' +
-        '<button id="flipr-tp-hide" style="' + btnCss + '">Hide</button></span>' +
-      '</div><div id="flipr-tp-body"></div>';
-    document.body.appendChild(el);
-    probeOverlayEl = el;
-    // Drag by the header (mouse + touch, so it works on the PDA).
-    (function () {
-      const head = el.querySelector('#flipr-tp-head');
-      let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
-      const pt = (e) => (e.touches && e.touches[0]) ? e.touches[0] : e;
-      const down = (e) => {
-        if (e.target && (e.target.id === 'flipr-tp-copy' || e.target.id === 'flipr-tp-hide')) return;
-        const r = el.getBoundingClientRect();
-        ox = r.left; oy = r.top; sx = pt(e).clientX; sy = pt(e).clientY; dragging = true;
-        el.style.right = 'auto'; el.style.bottom = 'auto'; el.style.left = ox + 'px'; el.style.top = oy + 'px';
-        if (e.cancelable) e.preventDefault();
-      };
-      const move = (e) => {
-        if (!dragging) return;
-        el.style.left = (ox + pt(e).clientX - sx) + 'px';
-        el.style.top = (oy + pt(e).clientY - sy) + 'px';
-        if (e.cancelable) e.preventDefault();
-      };
-      const up = () => { dragging = false; };
-      head.addEventListener('mousedown', down);
-      head.addEventListener('touchstart', down, { passive: false });
-      window.addEventListener('mousemove', move);
-      window.addEventListener('touchmove', move, { passive: false });
-      window.addEventListener('mouseup', up);
-      window.addEventListener('touchend', up);
-    })();
-    el.querySelector('#flipr-tp-hide').addEventListener('click', () => {
-      settings.tradeProbe = false;
-      saveSettings(settings);
-      try { syncSettingsControls(); } catch (e) {}
-      probeOverlayHide();
-    });
-    el.querySelector('#flipr-tp-copy').addEventListener('click', () => {
-      const text = JSON.stringify(tradeProbeLog, null, 2);
-      const done = () => { try { showToast('FLIPR: trade probe log copied (' + tradeProbeLog.length + ' stages)'); } catch (e) {} };
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => probeFallbackCopy(text, done));
-        else probeFallbackCopy(text, done);
-      } catch (e) { probeFallbackCopy(text, done); }
-    });
-    return el;
-  }
-  function probeOverlayHide() {
-    if (probeOverlayEl && probeOverlayEl.parentNode) probeOverlayEl.parentNode.removeChild(probeOverlayEl);
-    probeOverlayEl = null;
-  }
-  function probeOverlayRender(snap, isNew) {
-    if (!settings.tradeProbe) { probeOverlayHide(); return; }
-    const el = probeOverlayEnsure();
-    if (!el) return;
-    const bodyEl = el.querySelector('#flipr-tp-body');
-    if (!bodyEl) return;
-    const yn = (b) => b ? '<span style="color:#19c37d">yes</span>' : '<span style="color:#e0674f">no</span>';
-    const s = (snap && snap.sel) || {};
-    const rows = [];
-    rows.push('<div><b>step</b> ' + probeEsc(snap.step || '(none)') + (snap.tradeId ? ' &nbsp; <b>ID</b> ' + probeEsc(snap.tradeId) : '') + '</div>');
-    rows.push('<div><b>.trade-cont</b> ' + yn(s.tradeCont) + ' &nbsp; <b>.user.left</b> ' + yn(s.userLeft) + ' &nbsp; <b>.user.right</b> ' + yn(s.userRight) + '</div>');
-    rows.push('<div><b>accepted line</b> ' + yn(s.acceptedLine) + '</div>');
-    if (snap.classes && snap.classes.length) rows.push('<div style="margin-top:4px;opacity:.85"><b>trade classes:</b> ' + probeEsc(snap.classes.join(', ')) + '</div>');
-    if (snap.headings && snap.headings.length) rows.push('<div style="margin-top:4px;opacity:.85"><b>stage text:</b> ' + probeEsc(snap.headings.join(' | ')) + '</div>');
-    if (snap.error) rows.push('<div style="color:#e0674f;margin-top:4px">error: ' + probeEsc(snap.error) + '</div>');
-    const when = probeEsc((snap.t || '').replace('T', ' ').replace(/\..*/, ''));
-    rows.push('<div style="margin-top:6px;opacity:.6">stages captured: ' + tradeProbeLog.length + ' / ' + TRADE_PROBE_LIMIT + ' &middot; ' + when + (isNew ? ' (new)' : '') + '</div>');
-    bodyEl.innerHTML = rows.join('');
-  }
-
-  // Console convenience (desktop): fliprTradeProbe() toggles the probe and prints
-  // the captured lifecycle as a table; fliprTradeProbe(true|false) forces it. PDA
-  // users use the "Probe the live trade flow" checkbox under Player trades instead.
-  try {
-    window.fliprTradeProbe = function (on) {
-      settings.tradeProbe = (typeof on === 'boolean') ? on : !settings.tradeProbe;
-      saveSettings(settings);
-      try { syncSettingsControls(); } catch (e) {}
-      if (settings.tradeProbe) { lastProbeSig = ''; tradeProbeTick('manual'); } else probeOverlayHide();
-      try {
-        console.log('%c[FLIPR-PROBE] ' + (settings.tradeProbe ? 'ON' : 'OFF') + ' - ' + tradeProbeLog.length + ' stage(s) captured',
-          'color:#19c37d;font-weight:bold');
-        if (tradeProbeLog.length) console.table(tradeProbeLog.map((r) => ({
-          step: r.step, id: r.tradeId,
-          cont: !!(r.sel && r.sel.tradeCont), L: !!(r.sel && r.sel.userLeft), R: !!(r.sel && r.sel.userRight),
-          accepted: !!(r.sel && r.sel.acceptedLine), text: (r.headings || []).join(' | ')
-        })));
-      } catch (e) { /* console.table may be absent */ }
-      return '[FLIPR] trade probe ' + (settings.tradeProbe ? 'ON' : 'OFF') + '; copy window.__fliprProbeLog for the full log';
-    };
-    Object.defineProperty(window, '__fliprProbeLog', { get: () => tradeProbeLog, configurable: true });
-  } catch (e) { /* window not writable in the sandbox - the checkbox still works */ }
-
   // Persistent trade-log watcher. This used to attach a body-scoped subtree
   // MutationObserver (plus hashchange/popstate/pushState hooks) on EVERY Torn
   // page, firing scanTradeLog() on every DOM mutation site-wide - the single
@@ -7137,21 +7646,20 @@ yasukuni sword|65|70|49|54
   // arms. The short bounded trade poll (startTradePoll, trade.php-gated) remains
   // the safety net for in-sandbox nav events that can miss (the v2.41.0 reason).
   if (/\/trade\.php/i.test(location.pathname)) {
-    window.addEventListener('hashchange', () => { scanTradeLog(); tradeProbeTick('hashchange'); });
-    window.addEventListener('popstate', () => { scanTradeLog(); tradeProbeTick('popstate'); });
+    window.addEventListener('hashchange', scanTradeLog);
+    window.addEventListener('popstate', scanTradeLog);
     try {
-      new MutationObserver(() => { scanTradeLog(); tradeProbeTickRAF('mutation'); })
+      new MutationObserver(() => scanTradeLog())
         .observe(document.body || document.documentElement, { childList: true, subtree: true });
     } catch (e) {
       log('trade observer attach failed', e);
     }
     try {
-      const wrapHist = (orig) => function () { const r = orig.apply(this, arguments); try { scanTradeLog(); } catch (e) { /* ignore */ } try { tradeProbeTick('pushstate'); } catch (e) { /* ignore */ } return r; };
+      const wrapHist = (orig) => function () { const r = orig.apply(this, arguments); try { scanTradeLog(); } catch (e) { /* ignore */ } return r; };
       history.pushState = wrapHist(history.pushState);
       history.replaceState = wrapHist(history.replaceState);
     } catch (e) { /* history not writable - hashchange + observer still cover most cases */ }
     scanTradeLog();
-    tradeProbeTick('init'); // draw the probe for whatever trade stage is already on screen
   }
 
   ////////////////////////////////////////////////////////////////////////////
@@ -7573,11 +8081,12 @@ yasukuni sword|65|70|49|54
     }
   }
 
-  async function ensureItemCatalog(apiKey) {
+  // force: refetch even if fresh (the log named an item id the catalog lacks).
+  async function ensureItemCatalog(apiKey, force) {
     // Also refetch when meta is empty (a catalog cached before the meta field existed),
     // so the Set-exchange-value tool gets item types + abroad buy prices without waiting
     // out the 24h age window.
-    if (Date.now() - itemCatalog.fetchedAt < ITEM_CATALOG_MAX_AGE_MS
+    if (!force && Date.now() - itemCatalog.fetchedAt < ITEM_CATALOG_MAX_AGE_MS
         && Object.keys(itemCatalog.names).length
         && Object.keys(itemCatalog.meta || {}).length
         // ...and when it predates market value (Unrealized Profit needs it).
@@ -7612,8 +8121,274 @@ yasukuni sword|65|70|49|54
     return itemCatalog;
   }
 
+  // True when a log entry names an item id the cached catalog doesn't know - a new
+  // (e.g. event) item released after today's fetch. Without a refetch its buy/sale is
+  // booked as "Item #id", which never matches the real name the page logged, so it
+  // double-counts and its sale finds no cost.
+  const CATALOG_FORCE_GAP_MS = 60 * 60 * 1000; // at most one forced refetch an hour
+  let catalogForcedAt = 0;
+  function logHasUnknownItem(entries) {
+    for (const e of entries) {
+      const d = (e && e.data) || {};
+      const ids = (Array.isArray(d.items) ? d.items.map((it) => it && it.id) : []).concat(d.item);
+      if (ids.some((id) => id != null && !itemCatalog.names[id])) return true;
+    }
+    return false;
+  }
+
   function resolveItemName(id) {
     return itemCatalog.names[id] || `Item #${id}`;
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
+  ////  MUG CREDIT (buy-mug cost basis)
+  ////////////////////////////////////////////////////////////////////////////
+  //
+  // A buy-mug is buy -> mug -> resell. The mug is money taken straight back off
+  // the purchase, so it belongs in the cost basis: buy 2 at $4m, mug $400k, and
+  // those two cost $3.8m each, not $4m. Without this a mugged flip reports a
+  // loss it never made.
+  //
+  // Field names are PROBED, not assumed. Torn's log shape for a mug has not been
+  // confirmed here, and guessing at payload keys is the mistake that cost the
+  // MUGSHOT module six releases against the market DOM. Every probe reports the
+  // key it matched, so one debug export turns this from a guess into a fact.
+
+  // Anything whose key mentions "mug" wins; the explicit list is a fallback for
+  // a payload that names the field something else entirely.
+  // CONFIRMED off a live log entry (2026-07-20): type 8155, title "Attack mug",
+  // category "Attacking", payload { defender: <numeric player id>,
+  // money_mugged: <amount>, energy_used, chain, anonymous }. The probes below
+  // are kept as a fallback in case Torn renames a field, but this id is the
+  // primary detector - the same rule SALE_LOG_TYPE_IDS already follows.
+  const MUG_LOG_TYPE_IDS = new Set([8155]);
+
+  const MUG_AMOUNT_FALLBACK_KEYS = ['money_mugged', 'mugged', 'stolen', 'money', 'amount', 'cash'];
+  const MUG_WHO_FALLBACK_KEYS = ['defender_id', 'defender', 'victim_id', 'victim', 'target_id', 'target', 'user_id'];
+
+  // Purchases and the mug that follows are minutes apart in practice. A day is
+  // generous enough to absorb a delayed poll while still refusing to credit a
+  // mug against a purchase from last week.
+  const MUG_MATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+  function extractMug(entry) {
+    const d = entry && entry.data ? entry.data : null;
+    if (!d || typeof d !== 'object') return null;
+
+    let amount = null;
+    let amountKey = null;
+    for (const [k, v] of Object.entries(d)) {
+      if (!/mug/i.test(k)) continue;
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) {
+        amount = n;
+        amountKey = k;
+        break;
+      }
+    }
+    if (amount == null) {
+      for (const k of MUG_AMOUNT_FALLBACK_KEYS) {
+        const n = Number(d[k]);
+        if (Number.isFinite(n) && n > 0) {
+          amount = n;
+          amountKey = k;
+          break;
+        }
+      }
+    }
+    // A mug of zero is a real outcome (mug protection, or they banked first) but
+    // there is nothing to credit, so it is not an error and not a match.
+    if (amount == null) return null;
+
+    let who = null;
+    let whoKey = null;
+    for (const [k, v] of Object.entries(d)) {
+      if (!/defender|victim|target/i.test(k)) continue;
+      if (v != null && v !== '') {
+        who = v;
+        whoKey = k;
+        break;
+      }
+    }
+    if (who == null) {
+      for (const k of MUG_WHO_FALLBACK_KEYS) {
+        if (d[k] != null && d[k] !== '') {
+          who = d[k];
+          whoKey = k;
+          break;
+        }
+      }
+    }
+    if (who == null) return null;
+
+    return { amount, who: String(who), amountKey, whoKey };
+  }
+
+  ////  PENDING MUGS
+  //
+  // A mug is often seen BEFORE the purchase it belongs to is attributable: the
+  // page stores a purchase instantly with no seller, and the seller only arrives
+  // when the API poll catches up. With no queue that mug is discarded and the
+  // credit is lost for good, which is exactly what happened to a confirmed
+  // $916,075.
+  //
+  // So an unmatched mug is parked and retried whenever new seller information
+  // lands. Persisted, because the poll that sees the mug and the one that
+  // attributes the purchase can be separated by a page reload.
+
+  function loadPendingMugs() {
+    const p = readJSON(PENDING_MUGS_KEY, []);
+    return Array.isArray(p) ? p : [];
+  }
+
+  function savePendingMugs(rows) {
+    writeJSON(PENDING_MUGS_KEY, rows.slice(-PENDING_MUG_MAX));
+  }
+
+  // Re-attempts every parked mug. Called after a seller backfill, since that is
+  // the event that can turn an unmatchable mug into a matchable one.
+  function retryPendingMugs() {
+    const pending = loadPendingMugs();
+    if (!pending.length) return 0;
+    const stillPending = [];
+    let credited = 0;
+    for (const p of pending) {
+      // Dropped once older than the match window: past that point it cannot
+      // match anything by definition, so retrying forever just grows the list.
+      if (Date.now() - (p.ts || 0) > MUG_MATCH_WINDOW_MS) continue;
+      const lot = applyMugCredit({ amount: p.amount, who: p.who }, p.entryId, p.ts);
+      if (lot) credited++;
+      else stillPending.push(p);
+    }
+    if (credited || stillPending.length !== pending.length) {
+      savePendingMugs(stillPending);
+    }
+    if (credited) {
+      log('retried pending mugs, credited', credited);
+      renderAll();
+    }
+    return credited;
+  }
+
+  ////  REPAIR PASS
+  //
+  // Recovers mug credits the live poller can no longer reach.
+  //
+  // Mug entries are never marked processed, but the watermark advances past them
+  // regardless, so a mug seen before its purchase had a seller attached is gone
+  // for good: the poller only reads forward and will never fetch it again. Two
+  // confirmed credits ($916,075 and $4,081,033) were lost exactly this way.
+  //
+  // This re-reads a wide window and does only two things: attach sellers to
+  // purchases that lack them, then apply mug credits. It deliberately does NOT
+  // create lots, record sales, mark ids processed, or move the watermark, so it
+  // can be run repeatedly and is safe to run at any time. mugRefs makes the
+  // credits idempotent, so a second run cannot double-count.
+  const MUG_REPAIR_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+  async function repairMugCredits(setStatus) {
+    const apiKey = getApiKey();
+    if (!apiKey) {
+      setStatus('No API key set.');
+      return;
+    }
+    setStatus('Reading the last 48 hours...');
+    const from = Math.floor((Date.now() - MUG_REPAIR_WINDOW_MS) / 1000);
+    let entries;
+    try {
+      ({ entries } = await fetchLogRange(apiKey, from, 0));
+    } catch (e) {
+      setStatus('Failed: ' + e.message);
+      return;
+    }
+
+    // Sellers FIRST, in one pass, so a mug later in the same list can match a
+    // purchase whose seller this pass has only just attached.
+    let attached = 0;
+    for (const entry of entries) {
+      const details = entry.details || {};
+      const category = String(details.category || '').toLowerCase();
+      const title = String(details.title || '').toLowerCase();
+      if (!PURCHASE_LOG_CATEGORIES.has(category) || !/buy|purchase/.test(title)) continue;
+      const seller = entry.data && entry.data.seller;
+      if (seller == null || seller === '') continue;
+      const items = Array.isArray(entry.data.items) ? entry.data.items : [];
+      const dataCostEach = Number(entry.data.cost_each);
+      const dataCostTotal = Number(entry.data.cost_total);
+      const totalQty = items.reduce((n, it) => n + (Number(it.qty) || 0), 0);
+      for (const item of items) {
+        const qty = Number(item.qty) || 0;
+        const unitCost = Number(
+          item.cost_each
+          ?? item.price
+          ?? (item.cost_total != null && qty ? item.cost_total / qty : undefined)
+          ?? (Number.isFinite(dataCostEach) ? dataCostEach : undefined)
+          ?? (Number.isFinite(dataCostTotal) && totalQty ? dataCostTotal / totalQty : NaN)
+        );
+        if (!qty || !Number.isFinite(unitCost)) continue;
+        if (annotateLotSeller(resolveItemName(item.id), unitCost, seller)) attached++;
+      }
+    }
+
+    // Then the mugs.
+    let credited = 0;
+    let unmatched = 0;
+    let total = 0;
+    for (const entry of entries) {
+      const details = entry.details || {};
+      const typeId = Number(details.id);
+      const title = String(details.title || '').toLowerCase();
+      if (!MUG_LOG_TYPE_IDS.has(typeId) && !/mug/.test(title)) continue;
+      const mug = extractMug(entry);
+      if (!mug) continue; // a zero mug: real outcome, nothing to credit
+      const ts = Number(entry.timestamp) ? Number(entry.timestamp) * 1000 : Date.now();
+      const lot = applyMugCredit(mug, entry.id, ts);
+      if (lot) {
+        credited++;
+        total += mug.amount;
+      } else {
+        unmatched++;
+      }
+    }
+
+    renderAll();
+    setStatus(
+      `Attached ${attached} seller${attached === 1 ? '' : 's'}. ` +
+      `Credited ${credited} mug${credited === 1 ? '' : 's'} worth ${money(total)}` +
+      (unmatched ? `, ${unmatched} unmatched (no purchase from that player in range).` : '.')
+    );
+  }
+
+  // Credits a mug against the most recent qualifying purchase from that seller.
+  // Most recent, because a buy-mug is mugged immediately after buying: if two
+  // purchases from one seller are open, the newer is the one that funded it.
+  function applyMugCredit(mug, entryId, mugTs) {
+    const who = String(mug.who).toLowerCase();
+    const ts = Number(mugTs) || Date.now();
+    const candidates = lots.filter((l) => {
+      // qty is deliberately NOT checked. The credit attaches to the purchase,
+      // which happened whether or not the goods have since been sold. Requiring
+      // stock on hand meant a buy-mug you had already flipped could never be
+      // credited, which is precisely how a $4,081,033 mug on two sold Donator
+      // Packs left a $888,890 'loss' on the books.
+      if (l.seller == null) return false;
+      if (String(l.seller).toLowerCase() !== who) return false;
+      // Idempotent: the same log entry can never discount a lot twice, however
+      // many times it is re-polled or however many tabs are open.
+      if (Array.isArray(l.mugRefs) && l.mugRefs.includes(entryId)) return false;
+      const age = ts - (l.ts || 0);
+      return age >= 0 && age <= MUG_MATCH_WINDOW_MS;
+    });
+    if (!candidates.length) return null;
+
+    candidates.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    const lot = candidates[0];
+    lot.mugCredit = (lot.mugCredit || 0) + mug.amount;
+    if (!Array.isArray(lot.mugRefs)) lot.mugRefs = [];
+    lot.mugRefs.push(entryId);
+    saveLots(lots);
+    log('mug credited', mug.amount, 'to', lot.itemName, 'from', lot.seller);
+    return lot;
   }
 
   // 'points market' is a guess at the category string, unverified against a
@@ -7696,6 +8471,11 @@ yasukuni sword|65|70|49|54
     const skipped = [];
     // Oldest first, so lots are recorded in the order they actually happened.
     const sorted = [...entries].sort((a, b) => a.timestamp - b.timestamp);
+    // The claimed-id list is saved once for the whole batch (finally below), not once
+    // per entry: a 300-entry import used to rewrite the ~40 KB list 300 times and make
+    // every other open tab reload it 300 times. All of this runs synchronously, so
+    // nothing can read storage between an entry's lot write and the batch save.
+    try {
     for (const entry of sorted) {
       maxTimestamp = Math.max(maxTimestamp, entry.timestamp);
       if (importCutoffMs) importEntryTsMs = (Number(entry.timestamp) || 0) * 1000;
@@ -7762,6 +8542,25 @@ yasukuni sword|65|70|49|54
       // sample used "Item market buy", but a Bazaar purchase's exact title
       // has never been observed live, so this stays deliberately broad.
       if (!isFlatShopType && (!PURCHASE_LOG_CATEGORIES.has(category) || !/buy|purchase/.test(title))) {
+        // Buy-mug: money taken back off a seller you just bought from lowers that lot's cost.
+        if (MUG_LOG_TYPE_IDS.has(typeId) || /mug/.test(title)) {
+          const mug = extractMug(entry);
+          if (mug) {
+            // Now, not the entry time: a lot logged in this same batch is stamped now too,
+            // and the match needs the mug to be no older than the purchase.
+            const mugTs = Date.now();
+            const applied = applyMugCredit(mug, entryId, mugTs);
+            Diag.bump(applied ? 'mugCredited' : 'mugParked');
+            if (!applied) {
+              // Park it: the purchase may not have its seller yet (on-page buys store none).
+              const pending = loadPendingMugs();
+              if (!pending.some((p) => p.entryId === entryId)) {
+                pending.push({ entryId, amount: mug.amount, who: mug.who, ts: mugTs });
+                savePendingMugs(pending);
+              }
+            }
+          }
+        }
         if (skipped.length < 20) skipped.push({ title: details.title, category: details.category });
         log('log entry skipped (not a purchase)', details.title, details.category);
         continue;
@@ -7786,7 +8585,7 @@ yasukuni sword|65|70|49|54
         const unitCost = Number(data.cost_each ?? (data.cost_total != null && qty ? data.cost_total / qty : NaN));
         if (qty && Number.isFinite(unitCost)) {
           matchedCount++;
-          logPurchaseIfNew('Points', qty, unitCost, `api-log:${entry.id}`);
+          logPurchaseIfNew('Points', qty, unitCost, `api-log:${entry.id}`, undefined, undefined, undefined, entry.timestamp * 1000);
         } else if (skipped.length < 20) {
           skipped.push({ title: details.title, category: details.category, rawData: entry.data });
         }
@@ -7810,7 +8609,7 @@ yasukuni sword|65|70|49|54
         const unitCost = Number(data.cost_each ?? (data.cost_total != null && qty ? data.cost_total / qty : NaN));
         if (data.item != null && qty && Number.isFinite(unitCost)) {
           matchedCount++;
-          logPurchaseIfNew(resolveItemName(data.item), qty, unitCost, `api-log:${entry.id}`);
+          logPurchaseIfNew(resolveItemName(data.item), qty, unitCost, `api-log:${entry.id}`, undefined, undefined, undefined, entry.timestamp * 1000);
         } else if (skipped.length < 20) {
           skipped.push({ title: details.title, category: details.category, rawData: entry.data });
         }
@@ -7863,8 +8662,11 @@ yasukuni sword|65|70|49|54
         matchedCount++;
         // item.uid (per-copy instance id, null for stackables) rides along so a
         // later sale can match this exact copy - see consumeLotsForSale.
-        logPurchaseIfNew(resolveItemName(item.id), qty, unitCost, `api-log:${entry.id}`, undefined, item.uid);
+        logPurchaseIfNew(resolveItemName(item.id), qty, unitCost, `api-log:${entry.id}`, undefined, item.uid, entry.data && entry.data.seller, entry.timestamp * 1000);
       }
+    }
+    } finally {
+      if (processedLogIdsDirty) { processedLogIdsDirty = false; saveProcessedLogIds(processedLogIds); }
     }
     if (maxTimestamp > logState.lastTimestamp) {
       logState = { lastTimestamp: maxTimestamp };
@@ -7874,6 +8676,7 @@ yasukuni sword|65|70|49|54
   }
 
   let logPollInFlight = false;
+  let lastPollOkSec = 0; // start time of this page load's last successful poll (see pollLog)
   // Set once Torn rejects the key outright (incorrect key / access level too low).
   // Torn warns that hammering the API with a bad key can get your IP temporarily
   // banned, so once a poll comes back with a fatal key error we stop polling
@@ -7891,15 +8694,52 @@ yasukuni sword|65|70|49|54
   // the window ends 2 min before the earliest lot/disposal/points lot, so it can
   // never overlap anything FLIPR already recorded.
   function loadBackfillState() {
-    try {
-      const p = JSON.parse(Store.get(BACKFILL_KEY, '{}'));
-      return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
-    } catch (e) { return {}; }
+    const p = readJSON(BACKFILL_KEY, {});
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
   }
   function saveBackfillState(st) {
-    try { Store.set(BACKFILL_KEY, JSON.stringify(st)); cloudTouch(); } catch (e) { log('saveBackfillState failed', e); }
+    writeJSON(BACKFILL_KEY, st);
   }
   const BACKFILL_TAB_ID = Math.random().toString(36).slice(2, 10);
+
+  // Every log entry in [fromSec, toSec], paging back from the newest (Torn returns
+  // newest first, 100 per call). toSec 0 = up to now. Used by both the first-run
+  // backfill and the live poll: a single limit=100 call silently dropped everything
+  // older than the newest 100 after a gap (hidden tab, PDA manual scan, busy busting).
+  // stopSec: stop paging once a page reaches this time too (the live poll passes
+  // "where my last good poll already looked", so a busy account doesn't page the
+  // whole 15-min window every 5 s).
+  async function fetchLogRange(apiKey, fromSec, toSec, onPage, stopSec) {
+    const all = [];
+    const seen = new Set();
+    let cursor = toSec || Infinity;
+    let pages = 0;
+    let capped = false;
+    for (;;) {
+      if (onPage) onPage(pages + 1);
+      const toPart = Number.isFinite(cursor) ? `&to=${cursor}` : '';
+      const data = await tornApiFetch(`https://api.torn.com/v2/user/log?key=${apiKey}&from=${fromSec}${toPart}&limit=100`);
+      pages++;
+      const got = extractLogEntries(data);
+      let oldest = Infinity;
+      let added = 0;
+      for (const e of got) {
+        const k = String(e && e.id);
+        if (!seen.has(k)) { seen.add(k); all.push(e); added++; }
+        const t = Number(e && e.timestamp);
+        if (t < oldest) oldest = t;
+      }
+      // Done when the page wasn't full or reached the window start. `to` is
+      // inclusive, so the next page restarts AT the oldest second (ids dedupe the
+      // overlap); a page with nothing new means that second alone overflows a
+      // page, so step past it.
+      if (got.length < 100 || !(oldest > Math.max(fromSec, stopSec || 0))) break;
+      if (pages >= BACKFILL_MAX_PAGES) { capped = true; break; }
+      cursor = added > 0 && oldest < cursor ? oldest : Math.min(cursor, oldest) - 1;
+      await new Promise((r) => setTimeout(r, BACKFILL_PAGE_GAP_MS));
+    }
+    return { entries: all, pages, capped };
+  }
   function backfillEligible(st) {
     if (st.done || (Number(st.attempts) || 0) >= 3) return false;
     if ((Number(salesData && salesData.totals && salesData.totals.salesCount) || 0) > 0) return false;
@@ -7924,34 +8764,10 @@ yasukuni sword|65|70|49|54
     }, Infinity);
     const toSec = Number.isFinite(firstMs) ? Math.min(nowSec, Math.floor(firstMs / 1000) - 120) : nowSec;
     const fromSec = toSec - BACKFILL_DAYS * 86400;
-    const all = [];
-    const seen = new Set();
-    let cursor = toSec;
-    let pages = 0;
-    let capped = false;
+    let all, pages, capped;
     try {
-      for (;;) {
-        setLogStatus(`Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${pages + 1}`);
-        const data = await tornApiFetch(`https://api.torn.com/v2/user/log?key=${apiKey}&from=${fromSec}&to=${cursor}&limit=100`);
-        pages++;
-        const got = extractLogEntries(data);
-        let oldest = Infinity;
-        let added = 0;
-        for (const e of got) {
-          const k = String(e && e.id);
-          if (!seen.has(k)) { seen.add(k); all.push(e); added++; }
-          const t = Number(e && e.timestamp);
-          if (t < oldest) oldest = t;
-        }
-        // Done when the page wasn't full or reached the window start. `to` is
-        // inclusive, so the next page restarts AT the oldest second (ids dedupe the
-        // overlap); a page with nothing new means that second alone overflows a
-        // page, so step past it.
-        if (got.length < 100 || !(oldest > fromSec)) break;
-        if (pages >= BACKFILL_MAX_PAGES) { capped = true; break; }
-        cursor = added > 0 && oldest < cursor ? oldest : Math.min(cursor, oldest) - 1;
-        await new Promise((r) => setTimeout(r, BACKFILL_PAGE_GAP_MS));
-      }
+      ({ entries: all, pages, capped } = await fetchLogRange(apiKey, fromSec, toSec,
+        (n) => setLogStatus(`Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${n}`)));
     } catch (e) {
       const unlocked = Object.assign({}, st, { lockId: null, lockUntil: 0 });
       if (e && (e.tornCode === 2 || e.tornCode === 16)) { saveBackfillState(unlocked); throw e; } // pollLog's key handling
@@ -8002,9 +8818,31 @@ yasukuni sword|65|70|49|54
     }
   }
 
-  async function pollLog() {
+  // Only one open tab auto-polls: every visible Torn window used to call the API 12
+  // times a minute for the same data, against Torn's 100/min per-player cap that other
+  // scripts share. A tab polls while it holds this short lease and renews it each tick;
+  // a hidden or closed tab stops renewing, so another visible tab takes over within
+  // POLL_LEASE_MS. Two tabs racing for a free lease both poll once - harmless, the
+  // log-id ledger dedupes - and the loser backs off next tick. Device-local (not synced).
+  const POLL_LEASE_KEY = 'flipr_poll_lease_v1';
+  const POLL_LEASE_MS = 15000;
+  function takePollLease() {
+    let lease = null;
+    try { lease = JSON.parse(Store.get(POLL_LEASE_KEY, 'null')); } catch (e) { /* treat as free */ }
+    const now = Date.now();
+    if (lease && lease.id !== BACKFILL_TAB_ID && Number(lease.until) > now) return false;
+    try { Store.set(POLL_LEASE_KEY, JSON.stringify({ id: BACKFILL_TAB_ID, until: now + POLL_LEASE_MS })); } catch (e) { /* poll anyway */ }
+    return true;
+  }
+
+  // force: a user-asked check (Scan now, key just saved) - skips the lease.
+  async function pollLog(force) {
     const apiKey = getApiKey();
-    if (!apiKey || logPollInFlight || logPollFatalError || document.hidden) return;
+    if (!apiKey || logPollFatalError || document.hidden) return;
+    // Lease before the in-flight check, so a long catch-up poll keeps renewing it
+    // and another tab doesn't start a second catch-up in parallel.
+    if (!force && !takePollLease()) return;
+    if (logPollInFlight) return;
     logPollInFlight = true;
     try {
       await ensureItemCatalog(apiKey);
@@ -8022,14 +8860,25 @@ yasukuni sword|65|70|49|54
       const since = logState.lastTimestamp
         ? Math.min(logState.lastTimestamp + 1, lookbackStart)
         : lookbackStart;
-      const data = await tornApiFetch(`https://api.torn.com/v2/user/log?key=${apiKey}&from=${since}&limit=100`);
-      const entries = extractLogEntries(data);
+      // Pages back past the newest 100 when the window holds more (after a gap). One
+      // call in the normal case; capped at BACKFILL_MAX_PAGES (4,000 entries).
+      // After a good poll in this page load, only page back to 5 min before it (far
+      // past Torn's ~26 s publish lag); the first poll after a load catches up fully.
+      const pollStartSec = Math.floor(Date.now() / 1000);
+      const { entries, capped } = await fetchLogRange(apiKey, since, 0, null, lastPollOkSec ? lastPollOkSec - 300 : 0);
+      if (capped) Diag.bump('pollCapped');
+      if (Date.now() - catalogForcedAt > CATALOG_FORCE_GAP_MS && logHasUnknownItem(entries)) {
+        catalogForcedAt = Date.now();
+        Diag.bump('catalogForced');
+        await ensureItemCatalog(apiKey, true);
+      }
       // Refresh the durable dedup ledger from storage first, so a purchase that
       // another open tab (every tab runs its own poll on the same key) already
       // logged and recorded is skipped here instead of double-counted.
       processedLogIds = loadProcessedLogIds();
       processedLogIdSet = new Set(processedLogIds);
       const { matchedCount, skipped } = processLogEntries(entries);
+      lastPollOkSec = pollStartSec;
       lastPollDebug = { at: new Date().toISOString(), since, fetchedCount: entries.length, matchedCount, skipped, error: null };
       setLogStatus(`Last checked ${new Date().toLocaleTimeString()}.`);
     } catch (e) {
