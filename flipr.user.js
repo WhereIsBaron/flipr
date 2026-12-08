@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.1
+// @version      2.54.2
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.1';
+  const SCRIPT_VERSION = '2.54.2';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -291,14 +291,49 @@
     }
   }
   function writeJSON(key, value, touch = true) {
+    let s = '';
     try {
-      Store.set(key, JSON.stringify(value));
+      s = JSON.stringify(value);
+      Store.set(key, s);
       if (touch) cloudTouch();
       return true;
     } catch (e) {
       log('save failed', key, e);
+      noteSaveFailure(key, s.length, e);
       return false;
     }
+  }
+  // A full browser storage for torn.com (seen on PDA, LuciusGrey 2026-12-08) made
+  // saves fail silently: imported sales never stuck and the import re-ran every few
+  // minutes. Kept in memory for the debug export because Diag can't save then either.
+  const saveFailures = [];
+  let saveFailToasted = false;
+  function noteSaveFailure(key, len, e) {
+    saveFailures.unshift({ key: String(key), len, err: String((e && e.name) || e).slice(0, 40), at: Date.now() });
+    if (saveFailures.length > 10) saveFailures.length = 10;
+    try { Diag.error('save:' + key, e); } catch (e2) { /* Diag not up yet */ }
+    const name = String(e && e.name);
+    if (saveFailToasted || (name !== 'QuotaExceededError' && name !== 'NS_ERROR_DOM_QUOTA_REACHED')) return;
+    saveFailToasted = true; // set first: if the toast itself saves, a failure must not loop
+    try {
+      showToast("FLIPR couldn't save: this browser's storage for Torn is full. New sales and buys won't stick until space is freed.");
+    } catch (e3) { saveFailToasted = false; /* panel not up yet; the next failure tries again */ }
+  }
+  // Debug export: how full localStorage is, and FLIPR's biggest keys.
+  function storageUsage() {
+    if (USE_GM_STORAGE) return 'GM storage';
+    try {
+      let total = 0;
+      const mine = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        const n = k.length + (localStorage.getItem(k) || '').length;
+        total += n;
+        if (k.startsWith(LS_PREFIX)) mine.push([k, n]);
+      }
+      mine.sort((a, b) => b[1] - a[1]);
+      return { totalChars: total, keys: localStorage.length, fliprChars: mine.reduce((t, m) => t + m[1], 0), fliprBiggest: mine.slice(0, 6) };
+    } catch (e) { return String(e && e.message); }
   }
 
   // Set by the CLOUD SYNC section once it initializes. Every saver below calls it
@@ -4392,6 +4427,8 @@
       // from this export.
       lastPollDebug,
       backfill: loadBackfillState(),
+      saveFailures,
+      storage: storageUsage(),
       // why the auto-poll might not be running.
       pollState: { manualScan: !!settings.manualScan, scanPageText: !!settings.scanPageText, timerStarted: logPollTimerStarted, inFlight: logPollInFlight, fatalKeyError: logPollFatalError, cloudOn: !!(CloudSync.enabled() && CloudSync.signedIn()) },
       itemCatalog: {
@@ -8698,7 +8735,7 @@ yasukuni sword|65|70|49|54
     return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
   }
   function saveBackfillState(st) {
-    writeJSON(BACKFILL_KEY, st);
+    return writeJSON(BACKFILL_KEY, st);
   }
   const BACKFILL_TAB_ID = Math.random().toString(36).slice(2, 10);
 
@@ -8755,14 +8792,26 @@ yasukuni sword|65|70|49|54
     // claim is re-checked before replaying, so of two tabs that raced, only the last
     // writer imports (the other sees a foreign lock and backs off).
     if (st.lockId && st.lockId !== BACKFILL_TAB_ID && Number(st.lockUntil) > Date.now()) return;
-    st = Object.assign({}, st, { lockId: BACKFILL_TAB_ID, lockUntil: Date.now() + 5 * 60 * 1000 });
-    saveBackfillState(st);
-    const nowSec = Math.floor(Date.now() / 1000);
-    const firstMs = [].concat(lots, disposals, pointsLots).reduce((m, r) => {
-      const t = Number(r && r.ts);
-      return t > 0 && t < m ? t : m;
-    }, Infinity);
-    const toSec = Number.isFinite(firstMs) ? Math.min(nowSec, Math.floor(firstMs / 1000) - 120) : nowSec;
+    const prevAttempts = Number(st.attempts) || 0;
+    // The window is pinned on the first claim and reused. Recomputing it on a re-run
+    // (a run whose results didn't save) slid it back a week each time, because
+    // imported lots carry their real, older buy time in ts. Their id starts with the
+    // ms they were CREATED, so "FLIPR's first record" uses whichever is later.
+    let toSec = Number(st.to) > 0 ? Number(st.to) : 0;
+    if (!toSec) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const firstMs = [].concat(lots, disposals, pointsLots).reduce((m, r) => {
+        const made = parseInt(String(r && r.id), 10);
+        const t = Math.max(Number(r && r.ts) || 0, made > 1e12 ? made : 0);
+        return t > 0 && t < m ? t : m;
+      }, Infinity);
+      toSec = Number.isFinite(firstMs) ? Math.min(nowSec, Math.floor(firstMs / 1000) - 120) : nowSec;
+    }
+    // The attempt counts at the claim, so a run that completes but can't save its
+    // done flag stops after 3 tries instead of re-importing every 5 minutes.
+    st = Object.assign({}, st, { lockId: BACKFILL_TAB_ID, lockUntil: Date.now() + 5 * 60 * 1000, to: toSec, attempts: prevAttempts + 1 });
+    // A claim that can't be saved means nothing the import books could be saved either.
+    if (!saveBackfillState(st)) return;
     const fromSec = toSec - BACKFILL_DAYS * 86400;
     let all, pages, capped;
     try {
@@ -8770,8 +8819,8 @@ yasukuni sword|65|70|49|54
         (n) => setLogStatus(`Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${n}`)));
     } catch (e) {
       const unlocked = Object.assign({}, st, { lockId: null, lockUntil: 0 });
-      if (e && (e.tornCode === 2 || e.tornCode === 16)) { saveBackfillState(unlocked); throw e; } // pollLog's key handling
-      st = Object.assign(unlocked, { attempts: (Number(st.attempts) || 0) + 1, lastError: String(e && e.message).slice(0, 120) });
+      if (e && (e.tornCode === 2 || e.tornCode === 16)) { saveBackfillState(Object.assign(unlocked, { attempts: prevAttempts })); throw e; } // pollLog's key handling; a bad key isn't a try
+      st = Object.assign(unlocked, { lastError: String(e && e.message).slice(0, 120) });
       saveBackfillState(st);
       Diag.error('backfill', e);
       return;
