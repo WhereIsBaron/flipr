@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.4
+// @version      2.54.5
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.4';
+  const SCRIPT_VERSION = '2.54.5';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -579,6 +579,10 @@
         // the set's point reward by. Entered by hand (there's no reliable no-key points
         // market feed); 0 until set. See renderSetProfit.
         pointsSellPrice: Number.isFinite(Number(parsed.pointsSellPrice)) ? Math.max(0, Number(parsed.pointsSellPrice)) : 0,
+        // Ignore buys cheaper than this many dollars each (whole dollars, 0 = off).
+        // Checked in logPurchaseIfNew, so it applies to the on-page scan and the API
+        // log alike: an ignored buy is never added to Holdings or toasted.
+        minBuyPrice: Number.isFinite(Number(parsed.minBuyPrice)) ? Math.min(Math.max(0, Math.floor(Number(parsed.minBuyPrice))), 1e12) : 0,
         // Order of the Profits tab sections, moved with the arrows on each header.
         profitsOrder: readProfitsOrder(parsed.profitsOrder),
         // Profits/Settings sections folded shut by tapping their header (per device).
@@ -587,7 +591,7 @@
         publicLook: parsed.publicLook === true,
       };
     } catch (e) {
-      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false };
+      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, minBuyPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false };
     }
   }
 
@@ -718,6 +722,14 @@
     const m = String(s == null ? '' : s).trim().toLowerCase().replace(/[$,\s]/g, '').match(/^(\d*\.?\d+)([kmb])?$/);
     if (!m) return NaN;
     return Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2]] || 1);
+  }
+  // "Ignore buys under $ each": whole dollars only. Commas and a leading $ are
+  // forgiven; empty, 0 or anything else means off. Clamped so a typo cannot
+  // silently exclude every buy.
+  function parseMinBuyPrice(s) {
+    const t = String(s == null ? '' : s).trim().replace(/^\$/, '').replace(/,/g, '').trim();
+    if (!/^\d+$/.test(t)) return 0;
+    return Math.min(Number(t), 1e12);
   }
 
   // Local-calendar day key (YYYY-MM-DD) for the permanent per-day
@@ -3331,6 +3343,8 @@
       + '<p>Turn off to rely only on the slower API log check.</p>'],
     manualscan: ['Manual scan', '<p><b>On</b> (PDA default): no background API polling. Instant detection still catches buys, and <b>Scan now</b> runs a full log check when you want one.</p>'
       + '<p><b>Off</b> (desktop default): FLIPR also checks your log every few seconds.</p><p>Applies straight away. Each device keeps its own setting.</p>'],
+    minbuy: ['Ignore cheap buys', '<p>A buy cheaper than this (per item) is not recorded at all: no Holdings row and no popup. Useful for stock you never flip, or $1 junk.</p>'
+      + '<p>0 records every buy. Applies to buys caught on the page and by the API log.</p>'],
     markettax: ['After-tax price', '<p>On the Item Market, tap a listing to see its price minus Torn&#39;s 5% sales tax, with a Copy button.</p>'
       + '<p>Read-only - it never fills or clicks anything.</p>'],
     quality: ['Quality &amp; bonuses', '<p>Adds a <b>Q %</b> quality badge and bonus percentages to weapons and armour on the Item Market, Bazaar, your Items page, Display Cases and Faction Armory.</p>'
@@ -3526,6 +3540,13 @@
           <div class="flipr-hint">Check your log on a button instead of constantly.</div>
           <button type="button" id="flipr-scan-now" class="flipr-btn">Scan now</button>
           <div id="flipr-scan-now-status" class="flipr-hint"></div>
+          <div class="flipr-opt">
+            <label class="flipr-checkbox-row" for="flipr-min-buy-price">Ignore buys under $ each</label>${q('minbuy')}
+          </div>
+          <div class="flipr-row">
+            <input type="number" id="flipr-min-buy-price" class="flipr-input-price" min="0" step="1" inputmode="numeric" placeholder="0" autocomplete="off">
+          </div>
+          <div class="flipr-hint">Buys cheaper than this are not recorded. 0 = record everything.</div>
         </div>
         <div class="flipr-section">
           <h4>Market tools</h4>
@@ -4139,6 +4160,16 @@
     refreshStatusLine();
   });
 
+  const minBuyInput = $('#flipr-min-buy-price');
+  minBuyInput.value = settings.minBuyPrice ? String(settings.minBuyPrice) : '';
+  const commitMinBuyPrice = () => {
+    settings.minBuyPrice = parseMinBuyPrice(minBuyInput.value);
+    minBuyInput.value = settings.minBuyPrice ? String(settings.minBuyPrice) : '';
+    saveSettings(settings);
+  };
+  minBuyInput.addEventListener('change', commitMinBuyPrice);
+  minBuyInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); minBuyInput.blur(); } });
+
   $('#flipr-manual-scan').checked = settings.manualScan;
   $('#flipr-manual-scan').addEventListener('change', (e) => {
     settings.manualScan = e.target.checked;
@@ -4528,6 +4559,7 @@
         marketTaxHelper: settings.marketTaxHelper,
         marketQuality: settings.marketQuality,
         trackTrades: settings.trackTrades,
+        minBuyPrice: settings.minBuyPrice,
         activeTab: settings.activeTab,
         // Read alongside platform.viewport above: a panel reported as missing or
         // half off-screen is usually a saved spot that no longer fits the screen.
@@ -5242,6 +5274,8 @@
     if (tt) tt.checked = settings.trackTrades;
     const dock = $('#flipr-launcher-dock');
     if (dock) dock.checked = settings.launcherMode === 'docked';
+    const minBuy = $('#flipr-min-buy-price');
+    if (minBuy && document.activeElement !== minBuy) minBuy.value = settings.minBuyPrice ? String(settings.minBuyPrice) : '';
   }
 
   // Realized-profit view: a summary block (the numbers RiotFrog asked for) plus a
@@ -6462,6 +6496,15 @@
     qty = Number(qty);
     unitCost = Number(unitCost);
     if (!itemName || !(qty > 0) || !(unitCost >= 0)) return;
+
+    // Ignore cheap buys (player setting, default off). This gate sits before any
+    // ticket is claimed or lot written, so BOTH paths - instant on-page and the API
+    // log - skip it. The API path has already claimed the log-entry id upstream, so
+    // the entry is not re-checked every poll. 0 = record everything.
+    if (Number(settings.minBuyPrice) > 0 && unitCost < Number(settings.minBuyPrice)) {
+      log('ignored cheap buy via', source, itemName, qty, unitCost);
+      return;
+    }
 
     const fingerprint = `${normalize(itemName)}|${qty}|${Math.round(qty * unitCost)}`;
     const isApiPollFallback = String(source || '').startsWith('api-log');
