@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.7
+// @version      2.54.8
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.7';
+  const SCRIPT_VERSION = '2.54.8';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -172,7 +172,7 @@
   // Settings fields that belong to ONE device and are never adopted from
   // another device's cloud copy (see cloudApplySnapshot). manualScan is the one that
   // mattered: the PDA default (on) leaking to desktop switched desktop's API poll off.
-  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab', 'profitsOrder', 'closedSections', 'publicLook'];
+  const CLOUD_DEVICE_LOCAL_SETTINGS = ['manualScan', 'collapsed', 'panelPos', 'collapsedPos', 'panelSize', 'launcherMode', 'dockIndex', 'activeTab', 'profitsOrder', 'closedSections', 'publicLook', 'showToasts'];
 
   // Torn's Custom Key Builder, pre-filled for FLIPR. The three selections below are
   // genuinely all this script calls:
@@ -370,7 +370,8 @@
     if (saveFailToasted || key === ITEM_CATALOG_KEY || (name !== 'QuotaExceededError' && name !== 'NS_ERROR_DOM_QUOTA_REACHED')) return;
     saveFailToasted = true; // set first: if the toast itself saves, a failure must not loop
     try {
-      showToast("FLIPR can't save: storage is full.");
+      // force: the storage-full warning must show even when pop-up notifications are off.
+      showToast("FLIPR can't save: storage is full.", null, true);
     } catch (e3) { saveFailToasted = false; /* panel not up yet; the next failure tries again */ }
   }
   // Debug export: how full localStorage is, and FLIPR's biggest keys.
@@ -589,9 +590,12 @@
         closedSections: Array.isArray(parsed.closedSections) ? parsed.closedSections.filter((k) => typeof k === 'string') : [],
         // Settings > Look: use FLIPR's classic (2.53) styling instead of the default.
         publicLook: parsed.publicLook === true,
+        // Show the auto-log pop-ups (buy/sale confirmations). On by default. A pure UI
+        // choice, so it is device-local (not synced); the storage-full warning ignores it.
+        showToasts: typeof parsed.showToasts === 'boolean' ? parsed.showToasts : true,
       };
     } catch (e) {
-      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, minBuyPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false };
+      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, minBuyPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false, showToasts: true };
     }
   }
 
@@ -898,7 +902,9 @@
   }
 
   function saveProcessedLogIds(ids) {
-    writeJSON(PROCESSED_LOG_IDS_KEY, ids);
+    // Return the write result so processLogEntries can refuse to record a batch
+    // whose "already stored" memory did not stick (storage full on the PDA).
+    return writeJSON(PROCESSED_LOG_IDS_KEY, ids);
   }
 
   // Bidirectional DOM<->API reconciliation tickets, shape { dom: {fp:[expiryMs]},
@@ -2370,7 +2376,7 @@
   // `market` is 'item' | 'bazaar' | 'points'. Points never match a lot in v1 (the
   // Points tab tracks lifetime purchases, not consumable holdings), so they land
   // wholly in the untracked bucket - fine, this account sold points once in 5 months.
-  function recordSale(itemName, qty, proceeds, fee, market, tsSeconds, saleUid, prefer) {
+  function recordSale(itemName, qty, proceeds, fee, market, tsSeconds, saleUid, prefer, logId) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     proceeds = Number(proceeds);
@@ -2428,6 +2434,10 @@
       ts,
       stats: matchedStats,
     };
+    // The Torn log entry this sale came from, so processSaleEntry can refuse a repeat
+    // even if the processed-id ledger was lost. Rows written before this field, and
+    // manual/trade sales, simply have no logId.
+    if (logId != null) record.logId = String(logId);
     // Feed the break-even guard. Done for EVERY sale, including ones with no cost
     // basis: "what does this sell for" is a separate question from "what did it
     // cost me", and crime-loot sales are perfectly good evidence of the former.
@@ -2655,6 +2665,17 @@
     const market = SALE_TYPE_MARKET[typeId] || 'item';
     const d = entry.data || {};
     const ts = entry.timestamp;
+    // Second line of defence behind the processed-id ledger: if this exact log entry's
+    // sale is already in the recent list, do not record it again. Catches a lost or
+    // evicted ledger (and keeps the async "claim saved, record didn't" gap harmless).
+    // Rows written before logId existed have none, so they are unaffected.
+    if (entry && entry.id != null) {
+      const logId = String(entry.id);
+      if ((salesData.recent || []).some((r) => r && String(r.logId) === logId)) {
+        log('sale entry already in recent, skipping', logId);
+        return null;
+      }
+    }
 
     let rec = null;
     if (market === 'points') {
@@ -2663,7 +2684,7 @@
       const qty = Number(d.quantity) || 0;
       const proceeds = Number(d.cost_total ?? (d.cost_each != null && qty ? d.cost_each * qty : NaN));
       if (!(qty > 0) || !Number.isFinite(proceeds)) return null;
-      rec = recordSale('Points', qty, proceeds, 0, 'points', ts);
+      rec = recordSale('Points', qty, proceeds, 0, 'points', ts, null, null, entry.id);
     } else if (market === 'shop') {
       // City shop sell (type 4210): FLAT shape { item, quantity, value_each,
       // total_value, area }, the sell counterpart of a shop BUY. NPC shops take
@@ -2674,7 +2695,7 @@
       const qty = Number(d.quantity) || 0;
       const proceeds = Number(d.total_value ?? (d.value_each != null && qty ? d.value_each * qty : NaN));
       if (!(qty > 0) || !Number.isFinite(proceeds) || d.item == null) return null;
-      rec = recordSale(resolveItemName(d.item), qty, proceeds, 0, 'shop', ts);
+      rec = recordSale(resolveItemName(d.item), qty, proceeds, 0, 'shop', ts, null, null, entry.id);
     } else {
       // Item market / bazaar: items[] holds {id, qty} but the MONEY is at entry level
       // (cost_total is NET, `fee` is the tax) - NOT inside items[]. Every sampled sell
@@ -2690,7 +2711,7 @@
       const fee = market === 'item' ? Number(d.fee) || 0 : 0;
       if (items.length > 1) log('sale entry has multiple item ids, folding to first', entry.id, items);
       // items[0].uid enables exact per-copy basis matching (null for stackables).
-      rec = recordSale(resolveItemName(items[0].id), totalQty, proceeds, fee, market, ts, items[0].uid);
+      rec = recordSale(resolveItemName(items[0].id), totalQty, proceeds, fee, market, ts, items[0].uid, undefined, entry.id);
     }
 
     if (rec) {
@@ -3588,6 +3609,16 @@
           <div class="flipr-hint">Buys cheaper than this are not recorded. 0 = record everything.</div>
         </div>
         <div class="flipr-section">
+          <h4>Notifications</h4>
+          <div class="flipr-opt">
+            <label class="flipr-checkbox-row">
+              <input type="checkbox" id="flipr-show-toasts">
+              Show pop-up notifications
+            </label>
+          </div>
+          <div class="flipr-hint">Turn off to stop the pop-ups. You can still undo a sale from Recent Sales.</div>
+        </div>
+        <div class="flipr-section">
           <h4>Market tools</h4>
           <div class="flipr-opt">
             <label class="flipr-checkbox-row">
@@ -4261,6 +4292,12 @@
     settings.trackTrades = e.target.checked;
     saveSettings(settings);
     if (settings.trackTrades) scanTradeLog(); // re-read the trade currently open, if any
+  });
+
+  $('#flipr-show-toasts').checked = settings.showToasts !== false;
+  $('#flipr-show-toasts').addEventListener('change', (e) => {
+    settings.showToasts = e.target.checked;
+    saveSettings(settings);
   });
 
   // Add a holding by hand - for stock bought before FLIPR (or with a
@@ -5315,6 +5352,8 @@
     if (mq) mq.checked = settings.marketQuality;
     const tt = $('#flipr-track-trades');
     if (tt) tt.checked = settings.trackTrades;
+    const st = $('#flipr-show-toasts');
+    if (st) st.checked = settings.showToasts !== false;
     const dock = $('#flipr-launcher-dock');
     if (dock) dock.checked = settings.launcherMode === 'docked';
     const minBuy = $('#flipr-min-buy-price');
@@ -6379,8 +6418,13 @@
   // just the fallback for whenever it isn't clicked away first.
   const TOAST_AUTO_DISMISS_MS = 5000;
 
-  function showToast(text, onUndo) {
-    if (importQuiet) return;
+  // force: always show (the storage-full warning), even with pop-ups off or during a
+  // quiet backfill. Every other toast honours Settings > Show pop-up notifications.
+  function showToast(text, onUndo, force) {
+    if (!force) {
+      if (importQuiet) return;
+      if (settings.showToasts === false) return;
+    }
     const toast = document.createElement('div');
     toast.className = 'flipr-toast';
     const msg = document.createElement('div');
@@ -8659,16 +8703,62 @@ yasukuni sword|65|70|49|54
     } catch (e) { /* diagnostics must never break the poll */ }
   }
 
+  // Whether processLogEntries will claim this entry's log id. Mirrors the claim sites in
+  // the loop below (sale, museum, purchase) WITHOUT side effects, so the whole batch's
+  // ids can be claimed and saved before any record is written. Keep the two in step.
+  function logEntryWillBeClaimed(entry) {
+    const details = entry.details || {};
+    const category = String(details.category || '').toLowerCase();
+    const title = String(details.title || '').toLowerCase();
+    const typeId = Number(details.id);
+    if (SALE_LOG_TYPE_IDS.has(typeId)) return true;
+    if (typeId === MUSEUM_EXCHANGE_LOG_TYPE_ID) return true;
+    if (FLAT_SHOP_LOG_TYPE_IDS.has(typeId)) return true;
+    return PURCHASE_LOG_CATEGORIES.has(category) && /buy|purchase/.test(title);
+  }
+
   function processLogEntries(entries) {
     let maxTimestamp = logState.lastTimestamp;
     let matchedCount = 0;
     const skipped = [];
     // Oldest first, so lots are recorded in the order they actually happened.
     const sorted = [...entries].sort((a, b) => a.timestamp - b.timestamp);
-    // The claimed-id list is saved once for the whole batch (finally below), not once
-    // per entry: a 300-entry import used to rewrite the ~40 KB list 300 times and make
-    // every other open tab reload it 300 times. All of this runs synchronously, so
-    // nothing can read storage between an entry's lot write and the batch save.
+
+    // Claim before record. Every id this batch will write is claimed and SAVED here,
+    // before a single lot/sale/points record exists. On the PDA a page navigation can
+    // reload the script between a record's save and the ledger save; the next load then
+    // re-reads the last 15 minutes, sees those entries as new, and records them again.
+    // Persisting the ledger first means a sale or lot can never reach storage without
+    // the memory that it was already recorded. If the ledger cannot be saved (storage
+    // full), nothing is recorded at all: the in-memory claims are rolled back, the
+    // watermark stays put, and the next tick tries again.
+    const claimedThisBatch = new Set();
+    for (const entry of sorted) {
+      const id = entry.id;
+      if (id === undefined || id === null || id === '') continue;
+      if (isLogIdProcessed(id)) continue;
+      if (!logEntryWillBeClaimed(entry)) continue;
+      if (markLogIdProcessed(id)) claimedThisBatch.add(String(id));
+    }
+    if (processedLogIdsDirty) {
+      if (!saveProcessedLogIds(processedLogIds)) {
+        for (const id of claimedThisBatch) {
+          const at = processedLogIds.indexOf(id);
+          if (at >= 0) processedLogIds.splice(at, 1);
+          processedLogIdSet.delete(id);
+        }
+        processedLogIdsDirty = false;
+        setLogStatus("Paused: can't save (storage full)");
+        return { matchedCount: 0, skipped: [], paused: true };
+      }
+      processedLogIdsDirty = false;
+    }
+
+    // The claimed-id list was saved once for the whole batch above, not once per entry:
+    // a 300-entry import used to rewrite the ~40 KB list 300 times and make every other
+    // open tab reload it 300 times. All of this runs synchronously, so nothing can read
+    // storage between an entry's lot write and the batch save.
+    const processedThisBatch = new Set();
     try {
     for (const entry of sorted) {
       maxTimestamp = Math.max(maxTimestamp, entry.timestamp);
@@ -8680,9 +8770,19 @@ yasukuni sword|65|70|49|54
       // to it first. This is what makes appending safe the way BUSTR's rebuild-
       // from-log model is safe by construction. Entries with no id (unexpected)
       // fall through to the watermark alone, exactly as before this ledger existed.
+      // Ids claimed above for THIS batch are processed once (a repeat of the same id
+      // inside the batch is skipped), even though the ledger already contains them.
       const entryId = entry.id;
       const hasEntryId = entryId !== undefined && entryId !== null && entryId !== '';
-      if (hasEntryId && isLogIdProcessed(entryId)) continue;
+      if (hasEntryId) {
+        const k = String(entryId);
+        if (claimedThisBatch.has(k)) {
+          if (processedThisBatch.has(k)) continue;
+          processedThisBatch.add(k);
+        } else if (isLogIdProcessed(entryId)) {
+          continue;
+        }
+      }
 
       const details = entry.details || {};
       const category = String(details.category || '').toLowerCase();
@@ -8860,7 +8960,12 @@ yasukuni sword|65|70|49|54
       }
     }
     } finally {
-      if (processedLogIdsDirty) { processedLogIdsDirty = false; saveProcessedLogIds(processedLogIds); }
+      // Belt and braces: a later claim can leave the ledger dirty (only when a huge
+      // batch evicted an early id from the FIFO while processing). Save it, and clear
+      // the flag only once the save actually succeeded, so a failure is retried.
+      if (processedLogIdsDirty) {
+        if (saveProcessedLogIds(processedLogIds)) processedLogIdsDirty = false;
+      }
     }
     if (maxTimestamp > logState.lastTimestamp) {
       logState = { lastTimestamp: maxTimestamp };
@@ -8994,13 +9099,19 @@ yasukuni sword|65|70|49|54
     const salesBefore = Number(salesData.totals.salesCount) || 0;
     importQuiet = true;
     importCutoffMs = toSec * 1000;
+    let replayPaused = false;
     try {
-      processLogEntries(all);
+      const replay = processLogEntries(all);
+      replayPaused = !!(replay && replay.paused);
     } finally {
       importQuiet = false;
       importCutoffMs = 0;
       importEntryTsMs = 0;
     }
+    // The id ledger could not be saved, so nothing was recorded: do not mark the import
+    // done (that would strand the week) and do not save a ledger or watermark. The lock
+    // expires on its own and the next poll retries.
+    if (replayPaused) return;
     // Old entries must not move the live watermark (it would widen the next poll).
     logState = prevLogState;
     saveLogState(logState);
@@ -9083,7 +9194,14 @@ yasukuni sword|65|70|49|54
       // logged and recorded is skipped here instead of double-counted.
       processedLogIds = loadProcessedLogIds();
       processedLogIdSet = new Set(processedLogIds);
-      const { matchedCount, skipped } = processLogEntries(entries);
+      const { matchedCount, skipped, paused } = processLogEntries(entries);
+      if (paused) {
+        // Nothing was recorded because the id ledger could not be saved. Leave the
+        // status message processLogEntries set ("Paused: can't save...") and do not
+        // mark the poll successful, so the next tick does a full re-fetch and retries.
+        lastPollDebug = { at: new Date().toISOString(), since, fetchedCount: entries.length, matchedCount: 0, skipped: [], error: 'paused: storage full' };
+        return;
+      }
       lastPollOkSec = pollStartSec;
       lastPollDebug = { at: new Date().toISOString(), since, fetchedCount: entries.length, matchedCount, skipped, error: null };
       setLogStatus(`Last checked ${new Date().toLocaleTimeString()}.`);
