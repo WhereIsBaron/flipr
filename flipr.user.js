@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.6
+// @version      2.54.7
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.6';
+  const SCRIPT_VERSION = '2.54.7';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -795,6 +795,45 @@
     }
     return salesData.items;
   }
+  // Folds one no-basis sale's hand-entered cost basis into the permanent day and item
+  // ledgers - the SAME arithmetic clearRecentSales uses. A manual basis lives only on
+  // its `recent` row, so this is how that profit survives once the row is trimmed or
+  // cleared. Frozen totals are never touched.
+  function foldManualBasisInto(r, daily, items) {
+    if (!r || r.matchedQty > 0) return;
+    const c = Number(r.manualCost);
+    if (!Number.isFinite(c)) return;
+    const p = Number(r.proceeds) || 0;
+    const day = daily[dayKeyOf(r.ts)];
+    if (day) { day.profit += p - c; day.cost += c; }
+    const b = items[String(r.itemName || '').trim()];
+    if (b) { b.mQty += Number(r.qty) || 0; b.mProceeds += p; b.mCost += c; b.profit += p - c; }
+  }
+  // Before the oldest `recent` rows are trimmed: carry what they add at render time into
+  // permanent storage so the displayed numbers do not change when they age out. The
+  // manual basis goes into day + item (foldManualBasisInto); the part that only reached
+  // the headline is kept in salesData.manualAdj; sale-level mug credits are summed into
+  // salesData.mugDropped (they only ever fed the "Mug credits (sold)" line). The frozen
+  // totals are deliberately left untouched.
+  function foldDroppedSales(dropped) {
+    if (!dropped || !dropped.length) return;
+    const daily = salesData.daily || (salesData.daily = {});
+    const items = itemLedger();
+    let mug = 0;
+    for (const r of dropped) {
+      mug += Number(r.mugCredit) || 0;
+      if (r.matchedQty > 0) continue;
+      const c = Number(r.manualCost);
+      if (!Number.isFinite(c)) continue;
+      foldManualBasisInto(r, daily, items);
+      const p = Number(r.proceeds) || 0;
+      const adj = salesData.manualAdj || (salesData.manualAdj = { profit: 0, proceeds: 0, qty: 0 });
+      adj.profit += p - c;
+      adj.proceeds += p;
+      adj.qty += Number(r.qty) || 0;
+    }
+    if (mug) salesData.mugDropped = (Number(salesData.mugDropped) || 0) + mug;
+  }
   function emptySalesTotals() {
     return {
       realizedProfit: 0, // matchedProceeds - matchedCost, the number the user asked for
@@ -836,7 +875,12 @@
       const items = (parsed && parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items))
         ? parsed.items
         : seedItemLedger(recent);
-      return { totals, recent, daily, items };
+      const out = { totals, recent, daily, items };
+      // Rows trimmed from `recent` park their hand-typed cost basis and sold-mug credit
+      // here (foldDroppedSales); dropping them on load lost them at every page reload.
+      if (parsed && parsed.manualAdj && typeof parsed.manualAdj === 'object' && !Array.isArray(parsed.manualAdj)) out.manualAdj = parsed.manualAdj;
+      if (Number(parsed && parsed.mugDropped)) out.mugDropped = Number(parsed.mugDropped);
+      return out;
     } catch (e) {
       return { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     }
@@ -2396,9 +2440,13 @@
     // Seed (if needed) BEFORE pushing, so a first-time seed can't count this sale twice.
     bookItemSale(itemLedger(), record, 1);
     salesData.recent.push(record);
-    // Keep only the most recent RECENT_SALES_MAX detail rows; the totals above
-    // already carry everything older, so nothing lifetime is lost by trimming.
+    // Keep only the most recent RECENT_SALES_MAX detail rows. The running totals and
+    // the day/item ledgers carry everything older, but a hand-entered cost basis or a
+    // sale-level mug credit lives ONLY on its row - so fold those in first, or the
+    // displayed profit would silently drop when the row ages out.
     if (salesData.recent.length > RECENT_SALES_MAX) {
+      const dropCount = salesData.recent.length - RECENT_SALES_MAX;
+      foldDroppedSales(salesData.recent.slice(0, dropCount));
       salesData.recent = salesData.recent.slice(-RECENT_SALES_MAX);
     }
     saveSales(salesData);
@@ -2426,16 +2474,7 @@
     // A hand-typed cost basis lives only on its `recent` row and is folded into the
     // day/item views at render time. Those rows are about to go, so bake each one
     // into its day and item bucket first, or that profit would vanish from both.
-    for (const r of (salesData.recent || [])) {
-      if (r.matchedQty > 0) continue;
-      const c = Number(r.manualCost);
-      if (!Number.isFinite(c)) continue;
-      const p = Number(r.proceeds) || 0;
-      const day = daily[dayKeyOf(r.ts)];
-      if (day) { day.profit += p - c; day.cost += c; }
-      const b = items[String(r.itemName || '').trim()];
-      if (b) { b.mQty += Number(r.qty) || 0; b.mProceeds += p; b.mCost += c; b.profit += p - c; }
-    }
+    for (const r of (salesData.recent || [])) foldManualBasisInto(r, daily, items);
     salesData = {
       totals: emptySalesTotals(),
       recent: [],
@@ -5079,14 +5118,18 @@
     // at lots that no longer exist after this - clear it with everything else.
     disposals = [];
     Store.del(DISPOSALS_KEY);
-    // Clear the durable dedup ledgers too, so a reset genuinely starts clean.
-    // Safe because the log watermark (logState.lastTimestamp) is left intact, so
-    // resetting does not re-import old purchases the ledger was suppressing.
-    processedLogIds = [];
-    processedLogIdSet = new Set();
-    Store.del(PROCESSED_LOG_IDS_KEY);
+    // The processed-log-id ledger is deliberately KEPT, not cleared. The poll always
+    // re-reads the last LOG_POLL_LOOKBACK_SECONDS of the log (since = min(watermark+1,
+    // now-900)), so that ledger is the only thing that stops those entries being
+    // re-imported after a reset - clearing it is what made recent buys/sells reappear.
+    // The watermark is also moved to now so a reset after time away does not backfill
+    // the whole gap.
+    logState = { lastTimestamp: Math.floor(Date.now() / 1000) };
+    saveLogState(logState);
     recentlyLoggedDomFingerprints.clear();
     Store.del(PENDING_TICKETS_KEY);
+    // A mug parked before the reset must not credit a lot created after it.
+    Store.del(PENDING_MUGS_KEY);
     // If sync is on, wipe the cloud copy too so this reset is not silently
     // restored on the next load and the user's other devices clear as well.
     if (cloudOn) CloudSync.wipe().catch((e) => log('cloud wipe after reset failed', e));
@@ -6028,7 +6071,11 @@
     // t.untrackedQty always: a sale eligible for a manual basis has matchedQty 0, so
     // its whole qty landed in untracked at record time, and dropping it from `recent`
     // (cleanup) also reverses that total.
-    let manualProfit = 0, manualProceeds = 0, manualQty = 0;
+    // Start from the hand-entered bases whose rows have already aged out of `recent`
+    // (foldDroppedSales parked their headline share in salesData.manualAdj); then add
+    // the rows still in the list. Counted once: a trimmed row is no longer in `recent`.
+    const droppedAdj = salesData.manualAdj || {};
+    let manualProfit = Number(droppedAdj.profit) || 0, manualProceeds = Number(droppedAdj.proceeds) || 0, manualQty = Number(droppedAdj.qty) || 0;
     for (const r of (salesData.recent || [])) {
       if (r.matchedQty > 0) continue;
       const c = Number(r.manualCost);
@@ -6063,8 +6110,10 @@
     // still on held lots are shown but not added, since they already cut those lots' cost.
     const mugFromLots = lots.reduce((sum, l) => sum + (l.mugCredit || 0), 0);
     // Sales carry their own credits for buy-mugs whose goods were already sold,
-    // where no lot survives to hold one. Both count toward the same total.
-    const mugFromSales = (salesData.recent || []).reduce((sum, r) => sum + (Number(r.mugCredit) || 0), 0);
+    // where no lot survives to hold one. Both count toward the same total. Credits on
+    // rows that have aged out of `recent` are kept in salesData.mugDropped.
+    const mugFromSales = (Number(salesData.mugDropped) || 0)
+      + (salesData.recent || []).reduce((sum, r) => sum + (Number(r.mugCredit) || 0), 0);
     const mugTotal = mugFromLots + mugFromSales;
     if (mugTotal > 0) {
       const mugRow = document.createElement('div');
