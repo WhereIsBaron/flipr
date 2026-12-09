@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.8
+// @version      2.55.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -57,7 +57,7 @@
 // "Sell Check" panel always works standalone. Flip DEBUG to true and
 // report the console output if it needs tightening.
 
-(() => {
+(async () => {
   'use strict';
 
   ////////////////////////////////////////////////////////////////////////////
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.8';
+  const SCRIPT_VERSION = '2.55.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -262,17 +262,37 @@
   const Store = {
     get(key, fallback) {
       if (USE_GM_STORAGE) return GM_getValue(key, fallback);
+      if (idbReads(key)) return idbMap.has(key) ? idbMap.get(key) : fallback;
       const v = localStorage.getItem(LS_PREFIX + key);
       return v === null ? fallback : v;
     },
     set(key, value) {
       if (USE_GM_STORAGE) return GM_setValue(key, value);
-      localStorage.setItem(LS_PREFIX + key, String(value));
+      const s = String(value);
+      if (idbWrites(key)) { idbMap.set(key, s); idbPut(key, s); return; }
+      localStorage.setItem(LS_PREFIX + key, s);
     },
     del(key) {
       if (USE_GM_STORAGE) return GM_deleteValue(key);
+      if (idbWrites(key)) { idbMap.delete(key); idbDelete(key); return; }
       localStorage.removeItem(LS_PREFIX + key);
     },
+    // Every FLIPR key this page knows about (used by freeSpace and the debug export).
+    keys() {
+      if (USE_GM_STORAGE) return [];
+      const out = idbActive ? [...idbMap.keys()] : [];
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(LS_PREFIX)) {
+            const n = k.slice(LS_PREFIX.length);
+            if (!out.includes(n)) out.push(n);
+          }
+        }
+      } catch (e) { /* enumeration is best effort */ }
+      return out;
+    },
+    preload: idbPreload,
   };
 
   // Every stored JSON blob goes through these two. readJSON: an unreadable value is
@@ -309,14 +329,10 @@
       // Rebuildable caches first; the _corrupt copies last, since one can be the only
       // copy of data that failed to read.
       const victims = [], corrupt = [];
-      if (typeof localStorage !== 'undefined') {
-        try {
-          for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
-            if (k && k.startsWith(LS_PREFIX) && k.endsWith('_corrupt')) corrupt.push(k.slice(LS_PREFIX.length));
-          }
-        } catch (e) { /* enumeration is best effort */ }
-      }
+      // Through Store so it sees IndexedDB-backed keys too (see IDB STORAGE).
+      try {
+        for (const k of Store.keys()) if (k.endsWith('_corrupt')) corrupt.push(k);
+      } catch (e) { /* enumeration is best effort */ }
       // The trade-backup constant is declared further down the file: guard it so a
       // quota failure during boot (before that line runs) still frees what it can.
       try { victims.push(TRADE_CLEANUP_BACKUP_KEY); } catch (e) { /* not initialised yet */ }
@@ -389,6 +405,275 @@
       mine.sort((a, b) => b[1] - a[1]);
       return { totalChars: total, keys: localStorage.length, fliprChars: mine.reduce((t, m) => t + m[1], 0), fliprBiggest: mine.slice(0, 6) };
     } catch (e) { return String(e && e.message); }
+  }
+
+  // ---- OPTIONAL INDEXEDDB STORAGE (Torn PDA, experimental) -------------------
+  // On Torn PDA everything lives in localStorage for torn.com, about 5M chars shared
+  // with Torn itself and every other script. When that is full, saves fail (lost
+  // sales, repeats, the import re-running). IndexedDB has its own, far bigger quota,
+  // so an opted-in player can keep FLIPR's data there instead. Desktop (GM storage)
+  // never touches this, and with the flag off nothing below runs.
+  //
+  // IndexedDB is async but Store is used synchronously everywhere, so this is a
+  // memory-cached write-behind shim: preload every FLIPR key into a Map before any
+  // FLIPR state is read, then get reads the Map and set/del update it at once and
+  // start an IndexedDB transaction synchronously.
+  //
+  // The on/off flag is a tiny PLAIN localStorage key, not in the settings blob: it
+  // decides where the settings themselves are read from, so it must be known first.
+  const IDB_FLAG_KEY = 'flipr_idb_on';
+  const IDB_BROKEN_KEY = 'flipr_idb_broken_v1'; // a write failed: localStorage copies are newer
+  const IDB_DB_NAME = 'flipr_idb';
+  const IDB_STORE_NAME = 'kv';
+  const IDB_MARKER_KEY = '__migrated_v1'; // written only after a verified migration
+  // These stay on localStorage even with IndexedDB on: the dedupe-critical ledger
+  // and log watermark must be exactly as durable as today (a synchronous write),
+  // and they are tiny. Everything else is the Map's.
+  const IDB_KEEP_LOCAL_KEYS = () => [PROCESSED_LOG_IDS_KEY, LOG_STATE_KEY];
+
+  let idbActive = false;       // the Map is the read source for migrated keys
+  let idbBroken = false;       // a write failed: new writes go to localStorage
+  let idbDb = null;
+  let idbMap = null;
+  let idbFallbackReason = null;
+  let idbMigrationStatus = 'off'; // off | checking | copying | verified | already | failed | restored
+  let idbMigrationKeys = 0;
+
+  function idbShortErr(e) { return String((e && e.message) || e).slice(0, 120); }
+  function idbFlagOn() {
+    if (!isPDA()) return false;
+    try { return localStorage.getItem(IDB_FLAG_KEY) === '1'; } catch (e) { return false; }
+  }
+  function idbKeepLocal(key) { return IDB_KEEP_LOCAL_KEYS().includes(String(key)); }
+  function idbReads(key) { return idbActive && !idbKeepLocal(key); }
+  function idbWrites(key) { return idbActive && !idbBroken && !idbKeepLocal(key); }
+  function storageBackendName() {
+    if (USE_GM_STORAGE) return 'GM_*';
+    return idbActive && !idbBroken ? 'IndexedDB' : 'localStorage';
+  }
+  function idbStatusText() {
+    const b = storageBackendName();
+    let s = 'Storage: ' + (b === 'IndexedDB' ? 'IndexedDB' : 'browser');
+    if (idbFallbackReason) s += ' (extra storage unavailable: ' + idbFallbackReason + ')';
+    return s;
+  }
+  // Public: every FLIPR key is this script's, except the flag itself and the keys
+  // that must stay durable on localStorage.
+  function idbOwnedKey(key) {
+    const k = String(key);
+    if (k === 'idb_on' || k === 'idb_broken_v1') return false;
+    return !idbKeepLocal(k);
+  }
+
+  function idbOpenDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined' || !indexedDB) { reject(new Error('IndexedDB unavailable')); return; }
+      let req;
+      try { req = indexedDB.open(IDB_DB_NAME, 1); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) db.createObjectStore(IDB_STORE_NAME);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+      req.onblocked = () => reject(new Error('IndexedDB open blocked'));
+    });
+  }
+  // One cursor pass: every key/value in the store as a Map.
+  function idbDump() {
+    return new Promise((resolve, reject) => {
+      const out = new Map();
+      let tx;
+      try { tx = idbDb.transaction(IDB_STORE_NAME, 'readonly'); } catch (e) { reject(e); return; }
+      const req = tx.objectStore(IDB_STORE_NAME).openCursor();
+      req.onsuccess = () => {
+        const c = req.result;
+        if (!c) { resolve(out); return; }
+        out.set(String(c.key), String(c.value));
+        c.continue();
+      };
+      req.onerror = () => reject(req.error || new Error('IndexedDB read failed'));
+    });
+  }
+  function idbTxDone(mode, fill) {
+    return new Promise((resolve, reject) => {
+      let tx;
+      try { tx = idbDb.transaction(IDB_STORE_NAME, mode); } catch (e) { reject(e); return; }
+      try { fill(tx.objectStore(IDB_STORE_NAME)); } catch (e) { reject(e); return; }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+    });
+  }
+  // Copy localStorage's FLIPR keys in, read them back, compare every value, write the
+  // marker, and only then delete the localStorage copies. Any doubt = delete nothing.
+  async function idbMigrate() {
+    idbMigrationStatus = 'copying';
+    const rows = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const full = localStorage.key(i);
+        if (!full || !full.startsWith(LS_PREFIX)) continue;
+        const key = full.slice(LS_PREFIX.length);
+        if (!idbOwnedKey(key)) continue;
+        rows.push([key, localStorage.getItem(full)]);
+      }
+    } catch (e) { idbMigrationStatus = 'failed'; idbFallbackReason = 'scan: ' + idbShortErr(e); return false; }
+    const chars = rows.reduce((n, r) => n + String(r[1] || '').length, 0);
+    try {
+      // No marker means IndexedDB is not authoritative, so a stale partial copy can
+      // be cleared before the fresh copy.
+      await idbTxDone('readwrite', (st) => {
+        st.clear();
+        for (const [k, v] of rows) st.put(v, k);
+      });
+      const back = await idbDump();
+      let total = 0;
+      let same = back.size === rows.length;
+      for (const [k, v] of rows) {
+        const got = back.get(k);
+        if (got !== String(v)) { same = false; break; }
+        total += got.length;
+      }
+      if (!same || total !== chars) {
+        idbMigrationStatus = 'failed'; idbFallbackReason = 'migration verify failed'; return false;
+      }
+      await idbTxDone('readwrite', (st) => {
+        st.put({ v: 1, at: Date.now(), count: rows.length, chars }, IDB_MARKER_KEY);
+      });
+      for (const [k] of rows) { try { localStorage.removeItem(LS_PREFIX + k); } catch (e) { /* keep it */ } }
+      idbMigrationStatus = 'verified';
+      idbMigrationKeys = rows.length;
+      return true;
+    } catch (e) {
+      idbMigrationStatus = 'failed'; idbFallbackReason = 'migration: ' + idbShortErr(e); return false;
+    }
+  }
+  async function idbPreload() {
+    if (!idbFlagOn() || USE_GM_STORAGE) return false;
+    idbMigrationStatus = 'checking';
+    try { idbDb = await idbOpenDb(); } catch (e) { idbMigrationStatus = 'failed'; idbFallbackReason = 'open: ' + idbShortErr(e); return false; }
+    try {
+      const marker = await new Promise((resolve, reject) => {
+        const tx = idbDb.transaction(IDB_STORE_NAME, 'readonly');
+        const req = tx.objectStore(IDB_STORE_NAME).get(IDB_MARKER_KEY);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('marker read failed'));
+      });
+      if (!marker) {
+        if (!(await idbMigrate())) { try { idbDb.close(); } catch (e) { /* ignore */ } idbDb = null; return false; }
+      } else {
+        idbMigrationStatus = 'already';
+      }
+      const dump = await idbDump();
+      dump.delete(IDB_MARKER_KEY);
+      for (const k of [...dump.keys()]) if (!idbOwnedKey(k)) dump.delete(k);
+      // A write failed last session and fell back to localStorage: those copies are
+      // NEWER than IndexedDB, so merge them in instead of deleting them below.
+      let broke = null;
+      try { broke = localStorage.getItem(IDB_BROKEN_KEY); } catch (e) { /* ignore */ }
+      if (broke) {
+        const merge = [];
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const full = localStorage.key(i);
+            if (!full || !full.startsWith(LS_PREFIX)) continue;
+            const k = full.slice(LS_PREFIX.length);
+            if (idbOwnedKey(k)) merge.push([k, localStorage.getItem(full)]);
+          }
+        } catch (e) { /* best effort */ }
+        for (const [k, v] of merge) dump.set(k, v);
+        if (merge.length) await idbTxDone('readwrite', (st) => { for (const [k, v] of merge) st.put(v, k); });
+        try { localStorage.removeItem(IDB_BROKEN_KEY); } catch (e) { /* ignore */ }
+      }
+      idbMap = dump;
+      idbActive = true;
+      // Leftover localStorage copies of migrated keys only waste space now.
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const full = localStorage.key(i);
+          if (!full || !full.startsWith(LS_PREFIX)) continue;
+          const key = full.slice(LS_PREFIX.length);
+          if (idbOwnedKey(key) || (key.endsWith('_corrupt') && idbOwnedKey(key.slice(0, -8)))) localStorage.removeItem(full);
+        }
+      } catch (e) { /* best effort */ }
+      return true;
+    } catch (e) {
+      idbMigrationStatus = 'failed'; idbFallbackReason = 'load: ' + idbShortErr(e);
+      try { idbDb.close(); } catch (e2) { /* ignore */ }
+      idbDb = null;
+      return false;
+    }
+  }
+  // Called when the player switches the setting off: copy the Map back to
+  // localStorage first, and stay on IndexedDB if it does not fit.
+  async function idbRestore() {
+    if (!idbActive || !idbMap) { idbMigrationStatus = 'restored'; return { ok: true }; }
+    const written = [];
+    try {
+      for (const [k, v] of idbMap) {
+        if (!idbOwnedKey(k)) continue;
+        localStorage.setItem(LS_PREFIX + k, String(v));
+        written.push(k);
+      }
+    } catch (e) {
+      for (const k of written) { try { localStorage.removeItem(LS_PREFIX + k); } catch (e2) { /* ignore */ } }
+      return { ok: false, message: 'Not enough browser storage to move the data back. Staying on IndexedDB.' };
+    }
+    // The copy is in localStorage now: clear IndexedDB so a later switch-on starts clean.
+    try { await idbTxDone('readwrite', (st) => st.clear()); } catch (e) { /* the flag still goes off */ }
+    idbMigrationStatus = 'restored';
+    return { ok: true };
+  }
+  function idbWriteFailed(key, value, e) {
+    if (!idbBroken) { idbBroken = true; idbFallbackReason = 'write: ' + idbShortErr(e); }
+    try { noteSaveFailure(key, String(value).length, e); } catch (e2) { /* never break a save */ }
+    // Keep this value reachable: fall back to localStorage for it and everything after.
+    try { localStorage.setItem(IDB_BROKEN_KEY, '1'); } catch (e4) { /* nothing more we can do */ }
+    try { localStorage.setItem(LS_PREFIX + key, String(value)); } catch (e3) { /* also full */ }
+  }
+  function idbDeleteFailed(key, e) {
+    if (!idbBroken) { idbBroken = true; idbFallbackReason = 'delete: ' + idbShortErr(e); }
+    try { noteSaveFailure(key, 0, e); } catch (e2) { /* never break a save */ }
+  }
+  function idbPut(key, value) {
+    let done = false;
+    const fail = (e) => { if (done) return; done = true; idbWriteFailed(key, value, e); };
+    let tx;
+    try {
+      tx = idbDb.transaction(IDB_STORE_NAME, 'readwrite');
+      tx.objectStore(IDB_STORE_NAME).put(value, key);
+    } catch (e) { fail(e); return; }
+    tx.oncomplete = () => { done = true; };
+    tx.onerror = () => fail(tx.error || new Error('IndexedDB write failed'));
+    tx.onabort = () => fail(tx.error || new Error('IndexedDB write aborted'));
+  }
+  function idbDelete(key) {
+    let done = false;
+    const fail = (e) => { if (done) return; done = true; idbDeleteFailed(key, e); };
+    let tx;
+    try {
+      tx = idbDb.transaction(IDB_STORE_NAME, 'readwrite');
+      tx.objectStore(IDB_STORE_NAME).delete(key);
+    } catch (e) { fail(e); return; }
+    tx.oncomplete = () => { done = true; };
+    tx.onerror = () => fail(tx.error || new Error('IndexedDB delete failed'));
+    tx.onabort = () => fail(tx.error || new Error('IndexedDB delete aborted'));
+  }
+  // Used when the player switches the setting on: a fresh start, so a leftover store
+  // from an older session can never be mistaken for newer data than localStorage.
+  async function idbWipe() {
+    let db = null;
+    try {
+      db = await idbOpenDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+        tx.objectStore(IDB_STORE_NAME).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('clear failed'));
+      });
+    } catch (e) { /* nothing to wipe */ }
+    finally { try { if (db) db.close(); } catch (e2) { /* ignore */ } }
   }
 
   // Set by the CLOUD SYNC section once it initializes. Every saver below calls it
@@ -625,6 +910,11 @@
   function saveDisposals() {
     writeJSON(DISPOSALS_KEY, disposals);
   }
+  // Opt-in IndexedDB storage (Torn PDA, experimental): fill the in-memory Map before
+  // ANY FLIPR state is read, so every Store.get below sees the same data. With the
+  // flag off this is a no-op and nothing is awaited, so nothing changes for anyone
+  // who does not opt in.
+  if (idbFlagOn()) await Store.preload();
   let lots = loadLots();
   let disposals = loadDisposals();
   let settings = loadSettings();
@@ -3618,6 +3908,15 @@
           </div>
           <div class="flipr-hint">Turn off to stop the pop-ups. You can still undo a sale from Recent Sales.</div>
         </div>
+        <div class="flipr-section" id="flipr-idb-section" style="display:none;">
+          <h4>Storage</h4>
+          <label class="flipr-checkbox-row">
+            <input type="checkbox" id="flipr-use-idb">
+            Use extra storage (Torn PDA, experimental)
+          </label>
+          <div class="flipr-hint">Stores FLIPR data in a bigger space. Try this if FLIPR says it can't save. Experimental.</div>
+          <div class="flipr-hint" id="flipr-idb-status"></div>
+        </div>
         <div class="flipr-section">
           <h4>Market tools</h4>
           <div class="flipr-opt">
@@ -4300,6 +4599,40 @@
     saveSettings(settings);
   });
 
+  // Optional IndexedDB storage (Torn PDA, experimental). PDA only, default off. The
+  // flag is read before the settings blob loads, so toggling it needs a reload.
+  (function initIdbSetting() {
+    const section = $('#flipr-idb-section');
+    const box = $('#flipr-use-idb');
+    const status = $('#flipr-idb-status');
+    if (!section || !box) return;
+    if (!isPDA()) return; // PDA only; the section stays hidden everywhere else
+    section.style.display = '';
+    box.checked = idbFlagOn();
+    const paint = (msg) => { if (status) status.textContent = msg || idbStatusText(); };
+    paint();
+    box.addEventListener('change', async () => {
+      if (box.checked === idbFlagOn()) return;
+      if (box.checked) {
+        if (typeof indexedDB === 'undefined' || !indexedDB) { box.checked = false; paint('IndexedDB is not available in this browser.'); return; }
+        paint('Turning extra storage on... reloading.');
+        box.disabled = true;
+        await idbWipe(); // fresh start: never mistake an old store for newer data
+        try { localStorage.setItem(IDB_FLAG_KEY, '1'); } catch (e) { box.disabled = false; box.checked = false; paint('Could not save the setting.'); return; }
+        setTimeout(() => location.reload(), 600);
+      } else {
+        box.disabled = true;
+        paint('Moving data back to browser storage...');
+        const res = await idbRestore();
+        box.disabled = false;
+        if (!res.ok) { box.checked = true; paint(res.message); return; }
+        try { localStorage.removeItem(IDB_FLAG_KEY); } catch (e) { /* ignore */ }
+        paint('Turning extra storage off... reloading.');
+        setTimeout(() => location.reload(), 400);
+      }
+    });
+  })();
+
   // Add a holding by hand - for stock bought before FLIPR (or with a
   // key that had no log access), and buys it missed. Same addLot() the detectors
   // use, so the row merges, edits and sells like any other. The name snaps to
@@ -4596,6 +4929,15 @@
       saveFailures,
       freedKeys,
       storage: storageUsage(),
+      // Optional IndexedDB storage (Torn PDA, experimental): which backend this page
+      // actually uses, why it fell back, the one-time migration state, and the
+      // IndexedDB side's key count / total chars when it is active.
+      storageBackend: storageBackendName(),
+      idbFallbackReason,
+      idbMigration: { status: idbMigrationStatus, keys: idbMigrationKeys },
+      idb: idbActive && idbMap
+        ? { keys: idbMap.size, chars: [...idbMap.values()].reduce((n, v) => n + String(v).length, 0) }
+        : null,
       // why the auto-poll might not be running.
       pollState: { manualScan: !!settings.manualScan, scanPageText: !!settings.scanPageText, timerStarted: logPollTimerStarted, inFlight: logPollInFlight, fatalKeyError: logPollFatalError, cloudOn: !!(CloudSync.enabled() && CloudSync.signedIn()) },
       itemCatalog: {
@@ -5354,6 +5696,8 @@
     if (tt) tt.checked = settings.trackTrades;
     const st = $('#flipr-show-toasts');
     if (st) st.checked = settings.showToasts !== false;
+    const ib = $('#flipr-use-idb');
+    if (ib) ib.checked = idbFlagOn();
     const dock = $('#flipr-launcher-dock');
     if (dock) dock.checked = settings.launcherMode === 'docked';
     const minBuy = $('#flipr-min-buy-price');
@@ -6423,7 +6767,9 @@
   function showToast(text, onUndo, force) {
     if (!force) {
       if (importQuiet) return;
-      if (settings.showToasts === false) return;
+      // During very early boot (a storage failure before settings loaded) this can
+      // still be in its TDZ; a toast must never break the caller.
+      try { if (settings.showToasts === false) return; } catch (e) { /* settings not ready */ }
     }
     const toast = document.createElement('div');
     toast.className = 'flipr-toast';
@@ -9109,9 +9455,13 @@ yasukuni sword|65|70|49|54
       importEntryTsMs = 0;
     }
     // The id ledger could not be saved, so nothing was recorded: do not mark the import
-    // done (that would strand the week) and do not save a ledger or watermark. The lock
-    // expires on its own and the next poll retries.
-    if (replayPaused) return;
+    // done (that would strand the week) and do not save a ledger or watermark. Release
+    // the lock and take back this try too, so a full device cannot burn one of the three
+    // attempts on a run that booked nothing (the restore save is best effort).
+    if (replayPaused) {
+      saveBackfillState(Object.assign({}, st, { lockId: null, lockUntil: 0, attempts: prevAttempts }));
+      return;
+    }
     // Old entries must not move the live watermark (it would widen the next poll).
     logState = prevLogState;
     saveLogState(logState);
@@ -9523,11 +9873,20 @@ yasukuni sword|65|70|49|54
   // Item Market quality filter (HIGHLIGHT-only, non-destructive): glow the tiles whose
   // derived Q% is >= a minimum (and, optionally, that carry a named bonus). Torn's own
   // filters cannot target our Q%, so this fills that gap; it only marks tiles, never
-  // hides or reorders them. State persists in localStorage.
-  const MQ_FILTER_KEY = 'flipr_mq_filter_v1';
+  // hides or reorders them. State persists through Store (so IndexedDB when it is on);
+  // the old direct-localStorage value is adopted once.
+  const MQ_FILTER_KEY = 'mq_filter_v1'; // Store adds the flipr_ prefix: flipr_mq_filter_v1 on disk
   let mqFilter = { on: false, minQ: 0, bonus: '' };
-  try { const s = JSON.parse(localStorage.getItem(MQ_FILTER_KEY) || 'null'); if (s && typeof s === 'object') mqFilter = { on: !!s.on, minQ: +s.minQ || 0, bonus: String(s.bonus || '') }; } catch (e) { /* defaults */ }
-  function mqSaveFilter() { try { localStorage.setItem(MQ_FILTER_KEY, JSON.stringify(mqFilter)); } catch (e) { /* ignore */ } }
+  try {
+    let raw = Store.get(MQ_FILTER_KEY, null);
+    if (raw == null) {
+      raw = localStorage.getItem(LS_PREFIX + MQ_FILTER_KEY);
+      if (raw != null) Store.set(MQ_FILTER_KEY, raw);
+    }
+    const s = JSON.parse(raw || 'null');
+    if (s && typeof s === 'object') mqFilter = { on: !!s.on, minQ: +s.minQ || 0, bonus: String(s.bonus || '') };
+  } catch (e) { /* defaults */ }
+  function mqSaveFilter() { try { Store.set(MQ_FILTER_KEY, JSON.stringify(mqFilter)); } catch (e) { /* ignore */ } }
   function mqMatchesFilter(quality, bonuses) {
     if (quality == null || quality < mqFilter.minQ) return false;
     const want = mqFilter.bonus.trim().toLowerCase();
