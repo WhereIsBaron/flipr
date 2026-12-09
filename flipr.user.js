@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.3
+// @version      2.54.4
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.3';
+  const SCRIPT_VERSION = '2.54.4';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -290,18 +290,70 @@
       return fallback;
     }
   }
+  // Running out of browser storage (seen on PDA): remember the keys freed this page
+  // load for the debug export, and keep the item catalog in memory only once evicted.
+  let inFreeSpace = false;
+  const freedKeys = [];
+  let catalogEvicted = false;
+  function isQuotaError(e) {
+    const n = String(e && e.name);
+    return n === 'QuotaExceededError' || n === 'NS_ERROR_DOM_QUOTA_REACHED';
+  }
+  // Delete only data FLIPR can rebuild, in order, retrying the caller's write after
+  // each deletion and stopping at the first success. Returns true when the retry
+  // worked. A key is never rewritten after being freed (the catalog is the only one).
+  function freeSpace(failedKey, retry) {
+    if (inFreeSpace) return false;
+    inFreeSpace = true;
+    try {
+      // Rebuildable caches first; the _corrupt copies last, since one can be the only
+      // copy of data that failed to read.
+      const victims = [], corrupt = [];
+      if (typeof localStorage !== 'undefined') {
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(LS_PREFIX) && k.endsWith('_corrupt')) corrupt.push(k.slice(LS_PREFIX.length));
+          }
+        } catch (e) { /* enumeration is best effort */ }
+      }
+      // The trade-backup constant is declared further down the file: guard it so a
+      // quota failure during boot (before that line runs) still frees what it can.
+      try { victims.push(TRADE_CLEANUP_BACKUP_KEY); } catch (e) { /* not initialised yet */ }
+      victims.push(DIAG_KEY, ITEM_CATALOG_KEY);
+      victims.push(...corrupt);
+      for (const name of victims) {
+        try { if (Store.get(name, null) == null) continue; } catch (e) { continue; }
+        try { Store.del(name); } catch (e) { continue; }
+        freedKeys.push(name);
+        if (name === ITEM_CATALOG_KEY) catalogEvicted = true;
+        // Never rewrite the very key just freed: the catalog stays memory-only.
+        if (name === failedKey) continue;
+        try { retry(); return true; } catch (e) { /* free one more */ }
+      }
+      return false;
+    } finally {
+      inFreeSpace = false;
+    }
+  }
   function writeJSON(key, value, touch = true) {
     let s = '';
     try {
       s = JSON.stringify(value);
       Store.set(key, s);
-      if (touch) cloudTouch();
-      return true;
     } catch (e) {
+      // Storage full: free caches FLIPR can rebuild and retry this one write. If that
+      // still fails, report it exactly as before (noteSaveFailure + the one toast).
+      if (isQuotaError(e) && freeSpace(key, () => { Store.set(key, s); })) {
+        if (touch) cloudTouch();
+        return true;
+      }
       log('save failed', key, e);
       noteSaveFailure(key, s.length, e);
       return false;
     }
+    if (touch) cloudTouch();
+    return true;
   }
   // A full browser storage for torn.com (seen on PDA, LuciusGrey 2026-12-08) made
   // saves fail silently: imported sales never stuck and the import re-ran every few
@@ -313,10 +365,12 @@
     if (saveFailures.length > 10) saveFailures.length = 10;
     try { Diag.error('save:' + key, e); } catch (e2) { /* Diag not up yet */ }
     const name = String(e && e.name);
-    if (saveFailToasted || (name !== 'QuotaExceededError' && name !== 'NS_ERROR_DOM_QUOTA_REACHED')) return;
+    // A cache (the item catalog) failing to save is not worth a toast: it still works
+    // in memory for this page load.
+    if (saveFailToasted || key === ITEM_CATALOG_KEY || (name !== 'QuotaExceededError' && name !== 'NS_ERROR_DOM_QUOTA_REACHED')) return;
     saveFailToasted = true; // set first: if the toast itself saves, a failure must not loop
     try {
-      showToast("FLIPR couldn't save: this browser's storage for Torn is full. New sales and buys won't stick until space is freed.");
+      showToast("FLIPR can't save: storage is full.");
     } catch (e3) { saveFailToasted = false; /* panel not up yet; the next failure tries again */ }
   }
   // Debug export: how full localStorage is, and FLIPR's biggest keys.
@@ -608,6 +662,9 @@
   }
 
   function saveItemCatalog(catalog) {
+    // Evicted to free storage: keep it in memory for the rest of this page load
+    // instead of immediately refilling the space we just freed.
+    if (catalogEvicted) return;
     writeJSON(ITEM_CATALOG_KEY, catalog, false); // daily cache, not synced
   }
 
@@ -4430,6 +4487,7 @@
       lastPollDebug,
       backfill: loadBackfillState(),
       saveFailures,
+      freedKeys,
       storage: storageUsage(),
       // why the auto-poll might not be running.
       pollState: { manualScan: !!settings.manualScan, scanPageText: !!settings.scanPageText, timerStarted: logPollTimerStarted, inFlight: logPollInFlight, fatalKeyError: logPollFatalError, cloudOn: !!(CloudSync.enabled() && CloudSync.signedIn()) },
