@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.54.5
+// @version      2.54.6
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.54.5';
+  const SCRIPT_VERSION = '2.54.6';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -8505,6 +8505,11 @@ yasukuni sword|65|70|49|54
   function applyMugCredit(mug, entryId, mugTs) {
     const who = String(mug.who).toLowerCase();
     const ts = Number(mugTs) || Date.now();
+    // One mug credits ONE lot, ever. The per-lot check below only skips the lot that
+    // already has this entry, so every re-poll of the same mug (entries are re-read for
+    // 15 min) used to credit the NEXT same-seller lot too.
+    const already = lots.find((l) => Array.isArray(l.mugRefs) && l.mugRefs.includes(entryId));
+    if (already) return already;
     const candidates = lots.filter((l) => {
       // qty is deliberately NOT checked. The credit attaches to the purchase,
       // which happened whether or not the goods have since been sold. Requiring
