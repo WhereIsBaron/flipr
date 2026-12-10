@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.0
+// @version      2.56.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -20,7 +20,7 @@
 // @connect      identitytoolkit.googleapis.com
 // @connect      securetoken.googleapis.com
 // @connect      firestore.googleapis.com
-// @antifeature  tracking Opt-in Cloud sync (off by default) backs up your own FLIPR data to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
+// @antifeature  tracking Opt-in Cloud sync (off by default) backs up your own FLIPR data, and opt-in debug uploads send diagnostics (holdings and sales only if you tick it), to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
 // @license      MIT
 // ==/UserScript==
 
@@ -36,7 +36,8 @@
 // Torn endpoint other than the official read-only Torn API, using the user's
 // own key, for the user's own account. Keep it that way.
 //
-// CLOUD SYNC (opt-in, OFF by default): the only data FLIPR ever sends off the
+// CLOUD SYNC (opt-in, OFF by default): together with the opt-in debug upload
+// below, the only data FLIPR ever sends off the
 // user's machine. When - and only when - the user explicitly turns on cloud
 // sync (Settings > Cloud sync, with a consent prompt), FLIPR mirrors the
 // user's OWN tracked data (holdings, sales, points, dedup ledgers, settings)
@@ -48,6 +49,16 @@
 // scoped to the user's own verified Torn id (server-mints a token for only
 // their own row), and the whole document is deleted when sync is turned off.
 // Nothing uploads until the user opts in. Keep it that way.
+//
+// DEBUG UPLOAD (opt-in): the same database, a SEPARATE flipr_debug/<id>
+// document, written only when the user taps "Send debug" (or ticks auto-send,
+// which is diagnostics-only and at most once an hour). The default payload is
+// the Diag record plus storage sizes - no holdings, no sale rows, no seller ids,
+// and never the API key; the Diag trace can include the user's own recent trade
+// ids, and the document records the Torn player id so the maintainer can reach
+// them. The full export goes up only on a manual send with a second, explicit
+// checkbox. One document, overwritten each time, deleted with the user's cloud
+// data and by its own delete button.
 // ---------------------------------------------------------------------------
 // See the FLIPR forum post changelog for version history.
 //
@@ -65,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.0';
+  const SCRIPT_VERSION = '2.56.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -156,6 +167,14 @@
   const CLOUD_ENABLED_KEY = 'flipr_cloud_enabled_v1';
   const CLOUD_AUTH_KEY = 'flipr_cloud_auth_v1';
   const CLOUD_META_KEY = 'flipr_cloud_meta_v1';
+  // Opt-in DEBUG UPLOAD consent, device-local like the cloud flags above: { auto,
+  // full, lastAutoAt }. Kept out of `settings`/CLOUD_SYNC_KEYS so adopting another
+  // device's snapshot can never switch uploads on for a device that never
+  // consented. `full` only widens MANUAL sends; auto sends are always Diag-only.
+  const DEBUG_UPLOAD_KEY = 'flipr_debug_upload_v1';
+  const DEBUG_UPLOAD_COLLECTION = 'flipr_debug';
+  const DEBUG_UPLOAD_AUTO_MIN_GAP_MS = 60 * 60 * 1000; // auto sends at most once an hour
+  const DEBUG_UPLOAD_MAX_CHARS = 900 * 1024; // Firestore caps one document at 1 MiB
   // The user data that syncs across devices (full-snapshot, newest-device-wins).
   // Deliberately EXCLUDES the API key (flipr_api_key) and the regenerating daily
   // item-name cache (flipr_item_catalog_v1).
@@ -753,6 +772,10 @@
           if (d.errors.length > DIAG_MAX_ERRORS) d.errors.length = DIAG_MAX_ERRORS;
           d.counters.errors = (d.counters.errors || 0) + 1;
           saveSoon();
+          // Opt-in debug upload on a caught error (see DEBUG UPLOAD). Function
+          // declaration, so this is safe even for an error thrown during init;
+          // the whole path is guarded and does nothing unless the user opted in.
+          if (typeof maybeAutoSendDebug === 'function') maybeAutoSendDebug();
         } catch (e) { /* diagnostics must never throw */ }
       },
       // Persist the furthest-stage trace for one trade id (mirrors recentTradeAttempts).
@@ -1441,6 +1464,11 @@
   const cloudDocPath = (uid) => `projects/${CLOUD_PROJECT_ID}/databases/(default)/documents/flipr_users/${uid}`;
   const cloudDocUrl = (uid) => `https://firestore.googleapis.com/v1/${cloudDocPath(uid)}`;
   const cloudCommitUrl = () => `https://firestore.googleapis.com/v1/projects/${CLOUD_PROJECT_ID}/databases/(default)/documents:commit`;
+  // The debug upload lands in its OWN collection, one doc per verified Torn/Firebase
+  // uid, overwritten on every send. Separate from flipr_users so a debug send can
+  // never touch (or restore) the user's synced data, and one doc keeps retention
+  // trivial: the latest send is all that is kept.
+  const debugDocPath = (uid) => `projects/${CLOUD_PROJECT_ID}/databases/(default)/documents/${DEBUG_UPLOAD_COLLECTION}/${uid}`;
 
   // Auth session (refresh token, uid, playerId), enabled flag, and sync meta all
   // live in their OWN device-local keys via Store - kept out of `settings`, out of
@@ -1460,6 +1488,18 @@
   const setCloudEnabled = (on) => { try { Store.set(CLOUD_ENABLED_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ } };
   const cloudLoadMeta = () => { try { const raw = Store.get(CLOUD_META_KEY, ''); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; } };
   const cloudSaveMeta = (m) => { try { Store.set(CLOUD_META_KEY, JSON.stringify(m || {})); } catch (e) { /* ignore */ } };
+  // Debug-upload consent flags (see DEBUG_UPLOAD_KEY). Function declarations, not
+  // consts, so an early Diag error during init can never hit a TDZ reference.
+  function debugUploadPrefs() {
+    try {
+      const raw = Store.get(DEBUG_UPLOAD_KEY, '');
+      const p = raw ? JSON.parse(raw) : {};
+      return { auto: !!p.auto, full: !!p.full, lastAutoAt: Number(p.lastAutoAt) || 0 };
+    } catch (e) { return { auto: false, full: false, lastAutoAt: 0 }; }
+  }
+  function saveDebugUploadPrefs(p) {
+    try { Store.set(DEBUG_UPLOAD_KEY, JSON.stringify({ auto: !!p.auto, full: !!p.full, lastAutoAt: Number(p.lastAutoAt) || 0 })); } catch (e) { /* ignore */ }
+  }
   const cloudSignedIn = () => { const a = cloudLoadAuth(); return !!(a && a.refreshToken); };
   const cloudAvailable = () => (isPDA() ? cloudHasPDABridge() : cloudHasGMXhr);
 
@@ -1530,6 +1570,37 @@
     const body = JSON.stringify({ writes: [{ delete: cloudDocPath(uid) }] });
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
     if (r.status !== 200) throw new Error('cloud delete failed (' + r.status + ')');
+  }
+
+  // One debug upload = one full overwrite of flipr_debug/<uid>. Same commit shape
+  // as cloudFsSet (update without updateMask = set-whole-document), but a separate
+  // path and a payload that is a single JSON string plus a few plain fields, so
+  // nothing here can read or rewrite the user's synced snapshot.
+  async function debugFsSet(uid, kind, jsonText) {
+    const t = await cloudEnsureToken();
+    const writeDoc = {
+      name: debugDocPath(uid),
+      fields: {
+        data: cloudToFs(jsonText),
+        at: cloudToFs(String(Date.now())),
+        kind: cloudToFs(kind),
+        scriptVersion: cloudToFs(SCRIPT_VERSION),
+        platform: cloudToFs(isPDA() ? 'pda' : 'desktop'),
+        // The Torn id behind this upload, so a report can be tied to a player
+        // (and reached) without decoding the Firebase uid. Public info, and the
+        // UI already says uploads are keyed to the user's Torn ID.
+        playerId: cloudToFs(String((cloudLoadAuth() || {}).playerId || '')),
+      },
+    };
+    const body = JSON.stringify({ writes: [{ update: writeDoc }] });
+    const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
+    if (r.status !== 200) throw new Error('debug upload failed (' + r.status + ')');
+  }
+  async function debugFsDelete(uid) {
+    const t = await cloudEnsureToken();
+    const body = JSON.stringify({ writes: [{ delete: debugDocPath(uid) }] });
+    const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
+    if (r.status !== 200) throw new Error('debug delete failed (' + r.status + ')');
   }
 
   function cloudBuildSnapshot() {
@@ -1660,6 +1731,9 @@
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
     const a = cloudLoadAuth();
     try { if (a) await cloudFsDelete(a.uid); } finally {
+      // The debug upload is cloud data too - a "delete my cloud data" must not
+      // leave it behind. Best effort: the main delete above is the important one.
+      try { if (a) await debugFsDelete(a.uid); } catch (e) { log('debug delete failed', e); }
       cloudSaveAuth(null); cloudIdToken = null; cloudIdTokenExpiry = 0; cloudSaveMeta({});
     }
   }
@@ -1670,6 +1744,7 @@
     const a = cloudLoadAuth(); if (!a) return;
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
     try { await cloudFsDelete(a.uid); } catch (e) { log('cloud wipe failed', e); }
+    try { await debugFsDelete(a.uid); } catch (e) { log('debug wipe failed', e); }
     cloudSaveMeta({ dataModifiedAt: Date.now(), lastSyncAt: Date.now() });
   }
 
@@ -3707,7 +3782,7 @@
       + '<p>That key can&#39;t see your money, messages or faction. If the boxes aren&#39;t ticked, tick them by hand. The key is only ever sent to Torn&#39;s API, except once when you turn on Cloud sync (see Cloud sync).</p>'],
     cloud: ['Cloud sync', '<p>Optional. Backs up your FLIPR data (holdings, sales, points, settings) to a private copy tied to your Torn ID, so desktop and the Torn PDA stay in sync.</p>'
       + '<p>The backup is kept in the script maintainer&#39;s database. Your API key is never stored there: when you turn sync on, it is sent once to FLIPR&#39;s sign-in server, which checks it with Torn to confirm your Torn ID and then discards it. Scan mode stays per device. Turning this off deletes the backup.</p>'],
-    debug: ['Debug export', '<p>Copies your settings, holdings and log-sync state so the script maintainer can debug a problem. Your API key is never included.</p>'],
+    debug: ['Debug export', '<p>Copies your settings, holdings and log-sync state so the script maintainer can debug a problem. Your API key is never included.</p><p>You can also send it to the maintainer\'s database instead of copying it - diagnostics only by default, holdings and sales only if you tick that box.</p>'],
   };
   const q = (key) => `<span class="flipr-q" data-help="${key}" title="What is this?">?</span>`;
 
@@ -3995,6 +4070,22 @@
           <div class="flipr-hint">For the script maintainer. Never includes your API key.</div>
           <button class="flipr-btn flipr-btn-block" id="flipr-debug-export-btn">Copy debug export</button>
           <textarea id="flipr-debug-export-area" readonly class="flipr-debug-textarea" style="display:none;"></textarea>
+          <div class="flipr-opt" style="margin-top:8px;">
+            <label class="flipr-checkbox-row">
+              <input type="checkbox" id="flipr-debug-upload-auto">
+              Send debug automatically when FLIPR hits an error
+            </label>
+          </div>
+          <div class="flipr-opt">
+            <label class="flipr-checkbox-row">
+              <input type="checkbox" id="flipr-debug-upload-full">
+              Include my holdings and sales in manual sends
+            </label>
+          </div>
+          <div class="flipr-hint">Uploads go to the same private database as Cloud sync, keyed to your Torn ID: diagnostics only by default, and the extra holdings/sales data only if you tick the second box. Auto sends are always diagnostics only, at most once an hour.</div>
+          <button class="flipr-btn flipr-btn-block" id="flipr-debug-upload-btn">Send debug to The_Baron</button>
+          <button class="flipr-btn flipr-btn-danger flipr-btn-block" id="flipr-debug-upload-delete" style="display:none;">Delete my uploaded debug data</button>
+          <div id="flipr-debug-upload-status" class="flipr-holding-meta"></div>
         </div>
         <div class="flipr-section">
           <button class="flipr-btn flipr-btn-danger flipr-btn-block" id="flipr-reset-btn">Reset all data</button>
@@ -5106,6 +5197,135 @@
     }
   });
 
+  ////////////////////////////////////////////////////////////////////////////
+  ////  DEBUG UPLOAD (opt-in, manual + optional auto-on-error)
+  ////////////////////////////////////////////////////////////////////////////
+  // Instead of chasing a user for a pasted export, they can send it to their
+  // own flipr_debug/<uid> document (see debugFsSet). Two payload levels:
+  //   'diag' - the safe record: version, platform, storage sizes, save failures,
+  //            the Diag counters/error ring. No holdings, no sale rows, no seller
+  //            ids, no API key (the Diag trace may carry the user's own trade ids).
+  //   'full' - the same thing Copy debug export produces, ONLY on a manual
+  //            send with the second checkbox ticked. Auto sends are always
+  //            'diag', so an error can never silently upload someone's books.
+  // Consent lives in the device-local DEBUG_UPLOAD_KEY (never synced), and
+  // nothing is sent unless the user ticked or tapped: same bar as cloud sync.
+  function buildDebugUploadPayload(kind) {
+    if (kind === 'full') return buildDebugExport();
+    return {
+      scriptVersion: SCRIPT_VERSION,
+      exportedAt: new Date().toISOString(),
+      kind: 'diag',
+      platform: { isPDA: isPDA(), useGM: USE_GM_STORAGE, viewport: `${window.innerWidth}x${window.innerHeight}` },
+      storage: storageUsage(),
+      saveFailures,
+      diag: Diag.snapshot(),
+    };
+  }
+
+  async function sendDebugUpload(kind, opts) {
+    const manual = !!(opts && opts.manual);
+    const statusEl = manual ? $('#flipr-debug-upload-status') : null;
+    const say = (txt) => { if (statusEl) statusEl.textContent = txt; };
+    try {
+      if (!cloudAvailable()) { say('Not available here (needs a userscript manager or the Torn PDA bridge).'); return false; }
+      let a = cloudLoadAuth();
+      if (!a || !a.refreshToken) {
+        if (!manual) return false; // auto never signs in - only a tap can consent
+        const apiKey = getApiKey();
+        if (!apiKey) { say('Save your Torn API key first.'); return false; }
+        if (!confirm('Send debug data without turning on Cloud sync?\n\n'
+          + 'To confirm your Torn ID, your API key is sent once to the FLIPR sign-in server, '
+          + 'which checks it with Torn and discards it - it is never stored. '
+          + 'This does not back up your FLIPR data.')) { say('Not sent.'); return false; }
+        say('Connecting...');
+        a = await cloudSignIn(apiKey);
+      }
+      const text = JSON.stringify(buildDebugUploadPayload(kind));
+      if (text.length > DEBUG_UPLOAD_MAX_CHARS) {
+        say('Too large to send - untick the holdings/sales box and try again.');
+        return false;
+      }
+      say('Sending...');
+      await debugFsSet(a.uid, kind, text);
+      // A manual send can sign in, so the delete button may have been hidden at init.
+      try { const del = $('#flipr-debug-upload-delete'); if (del) del.style.display = ''; } catch (e) { /* panel gone */ }
+      say(kind === 'full' ? 'Sent (diagnostics + holdings/sales).' : 'Sent (diagnostics only).');
+      return true;
+    } catch (e) {
+      say('Not sent: ' + (e && e.message ? e.message : 'failed'));
+      return false;
+    }
+  }
+
+  // Called from Diag.error. Does nothing unless the user opted in, is signed in
+  // (auto never signs in) and an hour has passed since the last auto send. The
+  // slot is claimed BEFORE the async work, so a burst of errors sends once.
+  let debugAutoInFlight = false;
+  function maybeAutoSendDebug() {
+    try {
+      const p = debugUploadPrefs();
+      if (!p.auto || debugAutoInFlight) return;
+      if (!cloudSignedIn() || !cloudAvailable()) return;
+      if (Date.now() - p.lastAutoAt < DEBUG_UPLOAD_AUTO_MIN_GAP_MS) return;
+      debugAutoInFlight = true;
+      p.lastAutoAt = Date.now();
+      saveDebugUploadPrefs(p);
+      setTimeout(() => {
+        sendDebugUpload('diag', { manual: false }).finally(() => { debugAutoInFlight = false; });
+      }, 3000); // let the error path finish writing its own state first
+    } catch (e) { /* diagnostics must never break anything */ }
+  }
+
+  (function wireDebugUpload() {
+    const auto = $('#flipr-debug-upload-auto');
+    const full = $('#flipr-debug-upload-full');
+    const btn = $('#flipr-debug-upload-btn');
+    const statusEl = $('#flipr-debug-upload-status');
+    const say = (t) => { if (statusEl) statusEl.textContent = t; };
+    const prefs = debugUploadPrefs();
+    if (auto) auto.checked = prefs.auto;
+    if (full) full.checked = prefs.full;
+    if (auto) auto.addEventListener('change', () => {
+      if (auto.checked && !confirm('Send diagnostics automatically when FLIPR hits an error?\n\n'
+        + 'This uploads FLIPR\'s diagnostics (counters, recent errors, device info) to the '
+        + 'maintainer\'s database, at most once an hour. It never includes your API key, '
+        + 'holdings or sales, and only works while you are signed in to Cloud sync.')) {
+        auto.checked = false;
+        return;
+      }
+      const p = debugUploadPrefs(); p.auto = auto.checked; saveDebugUploadPrefs(p);
+      say(auto.checked ? (cloudSignedIn() ? 'Auto-send on. Diagnostics only.' : 'Auto-send on. Turn on Cloud sync (or send once now) to sign in.') : 'Auto-send off.');
+    });
+    if (full) full.addEventListener('change', () => {
+      const p = debugUploadPrefs(); p.full = full.checked; saveDebugUploadPrefs(p);
+      say(full.checked ? 'Manual sends will include holdings and sales.' : 'Manual sends will be diagnostics only.');
+    });
+    if (btn) btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await sendDebugUpload(debugUploadPrefs().full ? 'full' : 'diag', { manual: true }); }
+      finally { btn.disabled = false; }
+    });
+    // A visible way to take an upload back: shown whenever this device is signed
+    // in, including when Cloud sync itself is off (a manual send can sign in).
+    const del = $('#flipr-debug-upload-delete');
+    if (del) {
+      del.style.display = cloudSignedIn() ? '' : 'none';
+      del.addEventListener('click', async () => {
+        if (!confirm('Delete your uploaded debug data?')) return;
+        const a = cloudLoadAuth();
+        if (!a) return;
+        try {
+          await debugFsDelete(a.uid);
+          say('Deleted.');
+        } catch (e) {
+          say('Not deleted: ' + (e && e.message ? e.message : 'failed'));
+        }
+      });
+    }
+  })();
+
   function currentFee() {
     const checked = panel.querySelector('input[name="flipr-fee"]:checked');
     if (!checked) return FEE_BAZAAR;
@@ -5537,6 +5757,11 @@
     Store.del(PENDING_TICKETS_KEY);
     // A mug parked before the reset must not credit a lot created after it.
     Store.del(PENDING_MUGS_KEY);
+    // Debug-upload consent is a choice, not data - reset it too so a cleared
+    // install never keeps silently uploading.
+    Store.del(DEBUG_UPLOAD_KEY);
+    { const cb = $('#flipr-debug-upload-auto'); if (cb) cb.checked = false; }
+    { const cb = $('#flipr-debug-upload-full'); if (cb) cb.checked = false; }
     // If sync is on, wipe the cloud copy too so this reset is not silently
     // restored on the next load and the user's other devices clear as well.
     if (cloudOn) CloudSync.wipe().catch((e) => log('cloud wipe after reset failed', e));
