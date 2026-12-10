@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.55.0
+// @version      2.56.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -65,7 +65,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.55.0';
+  const SCRIPT_VERSION = '2.56.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3890,6 +3890,9 @@
           <div class="flipr-hint">Check your log on a button instead of constantly.</div>
           <button type="button" id="flipr-scan-now" class="flipr-btn">Scan now</button>
           <div id="flipr-scan-now-status" class="flipr-hint"></div>
+          <button type="button" id="flipr-import-missed" class="flipr-btn">Import missed logs</button>
+          <div id="flipr-import-missed-status" class="flipr-hint"></div>
+          <div class="flipr-hint">Re-reads the last 7 days of your Torn log. Entries FLIPR already stored are skipped, so only misses are added.</div>
           <div class="flipr-opt">
             <label class="flipr-checkbox-row" for="flipr-min-buy-price">Ignore buys under $ each</label>${q('minbuy')}
           </div>
@@ -4563,6 +4566,31 @@
     try { if (/\/trade\.php/i.test(location.pathname)) readTradeLog(); } catch (e) { log('manual Scan now: readTradeLog failed', e); }
     try { if (CloudSync && CloudSync.pullNow) CloudSync.pullNow(); } catch (e) { log('manual Scan now: cloud pull failed', e); }
     if (statusEl) setTimeout(() => { statusEl.textContent = 'Last scan: ' + new Date().toLocaleTimeString(); }, 50);
+  });
+
+  // On-demand re-read of the last week. Safe to repeat: processLogEntries never
+  // records an entry id that is already in the processed-id ledger, so anything
+  // FLIPR already captured is skipped and only misses are added.
+  $('#flipr-import-missed').addEventListener('click', async () => {
+    const statusEl = $('#flipr-import-missed-status');
+    const btn = $('#flipr-import-missed');
+    const apiKey = getApiKey();
+    if (!apiKey) { if (statusEl) statusEl.textContent = 'Save your Torn API key first, then try again.'; return; }
+    if (statusEl) statusEl.textContent = `Re-reading the last ${BACKFILL_DAYS} days...`;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await runFirstRunBackfill(apiKey, true);
+      if (!statusEl) { /* nothing to show */ }
+      else if (!res) statusEl.textContent = 'Nothing to import.';
+      else if (res.busy) statusEl.textContent = 'Another FLIPR tab is already importing. Try again in a minute.';
+      else if (res.paused) statusEl.textContent = "Paused: storage is full. Nothing was recorded.";
+      else if (res.error) statusEl.textContent = 'Import failed: ' + res.error;
+      else statusEl.textContent = `Done: ${res.imported} missed entries imported` + (res.sales ? ` (${res.sales} sales).` : '.');
+    } catch (e) {
+      if (statusEl) statusEl.textContent = 'Import failed: ' + (e && e.message ? e.message : e);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   publicLookStyle.disabled = !settings.publicLook;
@@ -9393,21 +9421,25 @@ yasukuni sword|65|70|49|54
     return true;
   }
 
-  async function runFirstRunBackfill(apiKey) {
+  // force: the Settings button. It ignores the new-user gates and re-reads the last
+  // BACKFILL_DAYS ending now, but every entry already in the processed-id ledger is
+  // still skipped by processLogEntries, so only misses are recorded.
+  async function runFirstRunBackfill(apiKey, force) {
     let st = loadBackfillState();
-    if (!backfillEligible(st)) return;
+    if (!force && !backfillEligible(st)) return null;
     // One tab at a time: every open Torn tab runs its own poll. Claim a lock; the
     // claim is re-checked before replaying, so of two tabs that raced, only the last
     // writer imports (the other sees a foreign lock and backs off).
-    if (st.lockId && st.lockId !== BACKFILL_TAB_ID && Number(st.lockUntil) > Date.now()) return;
+    if (st.lockId && st.lockId !== BACKFILL_TAB_ID && Number(st.lockUntil) > Date.now()) return { busy: true };
     const prevAttempts = Number(st.attempts) || 0;
-    // The window is pinned on the first claim and reused. Recomputing it on a re-run
-    // (a run whose results didn't save) slid it back a week each time, because
+    // The normal window is pinned on the first claim and reused. Recomputing it on a
+    // re-run (a run whose results didn't save) slid it back a week each time, because
     // imported lots carry their real, older buy time in ts. Their id starts with the
     // ms they were CREATED, so "FLIPR's first record" uses whichever is later.
-    let toSec = Number(st.to) > 0 ? Number(st.to) : 0;
+    // A forced run always looks at the last week ending now.
+    const nowSec = Math.floor(Date.now() / 1000);
+    let toSec = force ? nowSec : (Number(st.to) > 0 ? Number(st.to) : 0);
     if (!toSec) {
-      const nowSec = Math.floor(Date.now() / 1000);
       const firstMs = [].concat(lots, disposals, pointsLots).reduce((m, r) => {
         const made = parseInt(String(r && r.id), 10);
         const t = Math.max(Number(r && r.ts) || 0, made > 1e12 ? made : 0);
@@ -9416,26 +9448,31 @@ yasukuni sword|65|70|49|54
       toSec = Number.isFinite(firstMs) ? Math.min(nowSec, Math.floor(firstMs / 1000) - 120) : nowSec;
     }
     // The attempt counts at the claim, so a run that completes but can't save its
-    // done flag stops after 3 tries instead of re-importing every 5 minutes.
-    st = Object.assign({}, st, { lockId: BACKFILL_TAB_ID, lockUntil: Date.now() + 5 * 60 * 1000, to: toSec, attempts: prevAttempts + 1 });
+    // done flag stops after 3 tries instead of re-importing every 5 minutes. A forced
+    // run does not spend one of those tries and does not touch the pinned window.
+    st = Object.assign({}, st, { lockId: BACKFILL_TAB_ID, lockUntil: Date.now() + 5 * 60 * 1000 });
+    if (!force) Object.assign(st, { to: toSec, attempts: prevAttempts + 1 });
     // A claim that can't be saved means nothing the import books could be saved either.
-    if (!saveBackfillState(st)) return;
+    if (!saveBackfillState(st)) return { error: 'could not save the import state (storage full)' };
     const fromSec = toSec - BACKFILL_DAYS * 86400;
     let all, pages, capped;
     try {
       ({ entries: all, pages, capped } = await fetchLogRange(apiKey, fromSec, toSec,
-        (n) => setLogStatus(`Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${n}`)));
+        (n) => setLogStatus(force
+          ? `Re-reading your last ${BACKFILL_DAYS} days of log entries, page ${n}...`
+          : `Importing your last ${BACKFILL_DAYS} days of buys and sales (one time only)... page ${n}`)));
     } catch (e) {
       const unlocked = Object.assign({}, st, { lockId: null, lockUntil: 0 });
       if (e && (e.tornCode === 2 || e.tornCode === 16)) { saveBackfillState(Object.assign(unlocked, { attempts: prevAttempts })); throw e; } // pollLog's key handling; a bad key isn't a try
       st = Object.assign(unlocked, { lastError: String(e && e.message).slice(0, 120) });
       saveBackfillState(st);
       Diag.error('backfill', e);
-      return;
+      return { error: String(e && e.message) };
     }
     // Another tab may have finished it, or taken the lock, while this one was paging.
     const latest = loadBackfillState();
-    if (latest.done || latest.lockId !== BACKFILL_TAB_ID) return;
+    if (latest.lockId !== BACKFILL_TAB_ID) return { busy: true };
+    if (!force && latest.done) return null;
 
     processedLogIds = loadProcessedLogIds();
     processedLogIdSet = new Set(processedLogIds);
@@ -9460,7 +9497,7 @@ yasukuni sword|65|70|49|54
     // attempts on a run that booked nothing (the restore save is best effort).
     if (replayPaused) {
       saveBackfillState(Object.assign({}, st, { lockId: null, lockUntil: 0, attempts: prevAttempts }));
-      return;
+      return { paused: true };
     }
     // Old entries must not move the live watermark (it would widen the next poll).
     logState = prevLogState;
@@ -9474,6 +9511,17 @@ yasukuni sword|65|70|49|54
     processedLogIdSet = new Set(ledger);
     saveProcessedLogIds(ledger);
     const sales = (Number(salesData.totals.salesCount) || 0) - salesBefore;
+    if (force) {
+      // Keep the normal run's done/pinned window untouched; record this run alongside it.
+      st = Object.assign({}, st, { lockId: null, lockUntil: 0,
+        lastForced: { at: Date.now(), from: fromSec, to: toSec, pages, capped, fetched: all.length, imported: fresh.length, sales } });
+      saveBackfillState(st);
+      log('forced backfill done', st.lastForced);
+      renderAll();
+      showToast(`FLIPR re-read your log: ${fresh.length} missed entries imported` +
+        (sales ? ` (${sales} sales)` : '') + (capped ? ' (busy week: only the newest part fit).' : '.'));
+      return { imported: fresh.length, sales, capped };
+    }
     st = { done: true, at: Date.now(), from: fromSec, to: toSec, pages, capped, fetched: all.length,
       imported: fresh.length, sales, attempts: Number(st.attempts) || 0 };
     saveBackfillState(st);
