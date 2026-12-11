@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.2
+// @version      2.56.3
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.2';
+  const SCRIPT_VERSION = '2.56.3';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3028,16 +3028,19 @@
 
   // Confirmed sell log-entry types (numeric details.id, read off the live log):
   // 1113 Item market sell, 1104 its legacy variant, 1226 Bazaar sell, 1221 its
-  // legacy variant, 5011 Points market sell, 4210 Item shop sell (city shops).
-  // 4210 is the sell counterpart of the shop BUY types (4200 city / 4201 abroad):
-  // a FLAT single-item entry { item, quantity, value_each, total_value, area },
-  // handled by the 'shop' branch in processSaleEntry. NPC shops take no tax, so
-  // proceeds == total_value and there is no fee. Field names differ from a shop
-  // BUY (value_each/total_value here, vs cost_each/cost_total for a buy). The
-  // abroad/travel shop SELL id has NOT been sampled yet (as 4201 was for buys);
-  // add it here once seen off a live log, same exact-id way - no title guessing.
-  const SALE_LOG_TYPE_IDS = new Set([1113, 1104, 1226, 1221, 5011, 4210]);
-  const SALE_TYPE_MARKET = { 1113: 'item', 1104: 'item', 1226: 'bazaar', 1221: 'bazaar', 5011: 'points', 4210: 'shop' };
+  // legacy variant, 5011 Points market sell, 4210 Item shop sell (city shops),
+  // 4211 Item abroad sell (type id confirmed from /torn/logtypes 2026-12-11).
+  // 4210/4211 are the sell counterparts of the shop BUY types (4200 city / 4201
+  // abroad): a FLAT single-item entry { item, quantity, value_each, total_value,
+  // area }, handled by the 'shop' branch in processSaleEntry. NPC shops take no
+  // tax, so proceeds == total_value and there is no fee. Field names differ from a
+  // shop BUY (value_each/total_value here, vs cost_each/cost_total for a buy).
+  // 4211's data shape has NOT been sampled yet, so the shop branch also accepts
+  // the buy-style names and an items[] array - never guess in a way that drops a
+  // real sale, and an unparsed 4211 gives its log id back (see processLogEntries).
+  const SALE_TYPE_SHOP_ABROAD = 4211;
+  const SALE_LOG_TYPE_IDS = new Set([1113, 1104, 1226, 1221, 5011, 4210, SALE_TYPE_SHOP_ABROAD]);
+  const SALE_TYPE_MARKET = { 1113: 'item', 1104: 'item', 1226: 'bazaar', 1221: 'bazaar', 5011: 'points', 4210: 'shop', [SALE_TYPE_SHOP_ABROAD]: 'shop' };
 
   // Turn one confirmed sale log entry into a ledger record, then refresh the panel
   // and toast it. Returns the record (truthy) so the caller can count it, or null if
@@ -3073,10 +3076,17 @@
       // differ from a shop BUY (value_each/total_value here, vs cost_each/
       // cost_total for a buy). There is no uid, so the cost basis matches by name
       // (FIFO over this item's lots), exactly like a stackable market sell.
-      const qty = Number(d.quantity) || 0;
-      const proceeds = Number(d.total_value ?? (d.value_each != null && qty ? d.value_each * qty : NaN));
-      if (!(qty > 0) || !Number.isFinite(proceeds) || d.item == null) return null;
-      rec = recordSale(resolveItemName(d.item), qty, proceeds, 0, 'shop', ts, null, null, entry.id);
+      // Abroad (4211) shares this branch, but its data shape has never been
+      // sampled: accept the buy-style names and an items[] array as well, rather
+      // than dropping a real sale on a guess about one field name.
+      const items = Array.isArray(d.items) ? d.items : [];
+      const itemId = d.item != null ? d.item : (items[0] ? items[0].id : null);
+      const qty = Number(d.quantity) || items.reduce((s, it) => s + (Number(it.qty) || 0), 0);
+      const each = d.value_each != null ? d.value_each : d.cost_each;
+      const total = d.total_value != null ? d.total_value : d.cost_total;
+      const proceeds = Number(total ?? (each != null && qty ? each * qty : NaN));
+      if (!(qty > 0) || !Number.isFinite(proceeds) || itemId == null) return null;
+      rec = recordSale(resolveItemName(itemId), qty, proceeds, 0, 'shop', ts, null, null, entry.id);
     } else {
       // Item market / bazaar: items[] holds {id, qty} but the MONEY is at entry level
       // (cost_total is NET, `fee` is the tax) - NOT inside items[]. Every sampled sell
@@ -9290,15 +9300,21 @@ yasukuni sword|65|70|49|54
   // gained, and record a completed trade - we need the exact log TYPE ID and the
   // raw `data` object of one real entry of each kind (Torn does not publish a
   // schema for `data`; it must be read off a live entry). This grabs ONE full
-  // example per distinct type id into the debug export. Capture-only, read-only,
-  // test-build-only: it changes nothing about what the poll records.
+  // example per distinct type id into the debug export: museum exchanges, trades,
+  // and any sell FLIPR does not recognise yet (an abroad sell). Capture-only,
+  // read-only, test-build-only: it changes nothing about what the poll records.
   const LOG_SHAPE_SAMPLE_LIMIT = 24;
   const logShapeSamples = [];
   function captureLogShape(entry, details, category, title, typeId) {
     try {
       const isTrade = category === 'trades' || /trade/.test(title);
       const isMuseum = category === 'museum' || /museum/.test(title);
-      if (!isTrade && !isMuseum) return;
+      // A sell Torn logged that FLIPR does not recognise (the abroad/travel shop
+      // sell has never been sampled, see SALE_LOG_TYPE_IDS): keep one example per
+      // type id so its details.id and data shape can be read straight from a
+      // player's debug export instead of asking them for an API log paste.
+      const isUnhandledSell = !isTrade && !isMuseum && /sell|sold/.test(title) && !SALE_LOG_TYPE_IDS.has(typeId);
+      if (!isTrade && !isMuseum && !isUnhandledSell) return;
       // These entries are never marked processed, so the rolling lookback re-sees
       // them every poll - dedup by type id (title as a fallback) so the sample
       // cannot grow unbounded; just count repeats.
@@ -9431,7 +9447,20 @@ yasukuni sword|65|70|49|54
         if (stored) { matchedCount++; Diag.bump('saleEntryRecorded'); }
         else {
           Diag.bump('saleEntryDropped');
-          if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, rawData: entry.data });
+          if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, typeId, rawData: entry.data });
+          // The abroad shop sell's data shape is unconfirmed (only its type id is
+          // known), so an unparsed 4211 must not stay claimed forever: give the id
+          // back and a later parser fix can still import it. The entry is re-seen
+          // on every poll, and nothing was recorded (recordSale rejects before it
+          // touches anything), so no duplicate is possible.
+          if (hasEntryId && typeId === SALE_TYPE_SHOP_ABROAD) {
+            const at = processedLogIds.indexOf(String(entryId));
+            if (at >= 0) {
+              processedLogIds.splice(at, 1);
+              processedLogIdSet.delete(String(entryId));
+              saveProcessedLogIds(processedLogIds);
+            }
+          }
         }
         continue;
       }
@@ -9472,7 +9501,7 @@ yasukuni sword|65|70|49|54
             }
           }
         }
-        if (skipped.length < 20) skipped.push({ title: details.title, category: details.category });
+        if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, typeId });
         log('log entry skipped (not a purchase)', details.title, details.category);
         continue;
       }
