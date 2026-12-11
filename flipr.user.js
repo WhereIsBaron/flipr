@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.1
+// @version      2.56.2
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.1';
+  const SCRIPT_VERSION = '2.56.2';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -389,6 +389,19 @@
     }
     if (touch) cloudTouch();
     return true;
+  }
+  // A failed save DURING an API log batch is not like the others. The batch claims a
+  // log entry's id before it records anything, and the claim is already in storage, so a
+  // sale whose own write failed would never be retried: the next poll sees the id as
+  // processed and the sale is gone for good (smoke-test finding G1). processLogEntries
+  // turns this flag into the same pause as a failed ledger write: claims rolled back, no
+  // watermark move, retried on the next tick. Outside a batch it does nothing, so an
+  // on-page write that fails behaves exactly as before.
+  let logBatchActive = false;
+  let logBatchSaveFailed = false;
+  function noteBatchSave(ok) {
+    if (ok === false && logBatchActive) logBatchSaveFailed = true;
+    return ok;
   }
   // A full browser storage for torn.com (seen on PDA, LuciusGrey 2026-12-08) made
   // saves fail silently: imported sales never stuck and the import re-ran every few
@@ -811,8 +824,11 @@
     return Array.isArray(parsed) ? parsed : [];
   }
 
+  // Returns false when the write failed. Most callers ignore it; the API log batch
+  // does not - a claimed entry whose lot/sale never reached storage is lost for good
+  // (see noteBatchSave).
   function saveLots(lots) {
-    writeJSON(STORAGE_KEY, lots);
+    return noteBatchSave(writeJSON(STORAGE_KEY, lots));
   }
 
   // A saved panel position is only usable if both numbers are there - a partial or
@@ -1203,7 +1219,7 @@
     }
   }
   function saveSales(data) {
-    writeJSON(SALES_KEY, data);
+    return noteBatchSave(writeJSON(SALES_KEY, data));
   }
 
   // The permanent "already stored" ledger for the API path: a flat list of every
@@ -9358,6 +9374,8 @@ yasukuni sword|65|70|49|54
     // open tab reload it 300 times. All of this runs synchronously, so nothing can read
     // storage between an entry's lot write and the batch save.
     const processedThisBatch = new Set();
+    logBatchActive = true;
+    logBatchSaveFailed = false;
     try {
     for (const entry of sorted) {
       maxTimestamp = Math.max(maxTimestamp, entry.timestamp);
@@ -9565,6 +9583,28 @@ yasukuni sword|65|70|49|54
       if (processedLogIdsDirty) {
         if (saveProcessedLogIds(processedLogIds)) processedLogIdsDirty = false;
       }
+      logBatchActive = false;
+    }
+    // A sale or lot whose write failed (finding G1). The entry's id is claimed, so the
+    // log can never retry it on its own: this has to be undone here or the sale is lost.
+    // Same pause as a ledger that could not be saved - claims rolled back, watermark left
+    // alone, "Paused: can't save", next tick re-fetches the batch. The half-written
+    // in-memory state is dropped for the storage copies so a retry cannot double-count.
+    if (logBatchSaveFailed) {
+      logBatchSaveFailed = false;
+      for (const id of claimedThisBatch) {
+        const at = processedLogIds.indexOf(id);
+        if (at >= 0) processedLogIds.splice(at, 1);
+        processedLogIdSet.delete(id);
+      }
+      processedLogIdsDirty = false;
+      // The claims reached storage before the record failed; write the rollback back too,
+      // or a page reload would load them again and the paused entry would never retry.
+      saveProcessedLogIds(processedLogIds);
+      lots = loadLots();
+      salesData = loadSales();
+      setLogStatus("Paused: can't save (storage full)");
+      return { matchedCount: 0, skipped: [], paused: true };
     }
     if (maxTimestamp > logState.lastTimestamp) {
       logState = { lastTimestamp: maxTimestamp };
