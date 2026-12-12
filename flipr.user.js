@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.6
+// @version      2.56.7
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.6';
+  const SCRIPT_VERSION = '2.56.7';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -214,7 +214,7 @@
   // no error - it just silently does nothing. Verified against TornW3b's working link:
   //   ...preferences.php#tab=api?step=addNewKey&title=TornW3B&user=basic,bazaar,log,...
   const CUSTOM_KEY_URL =
-    'https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=FLIPR&user=basic,log&torn=items';
+    'https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=FLIPR&user=basic,log,inventory&torn=items';
 
   const FETCH_TIMEOUT_MS = 10000;
   const API_KEY_REGEX = /^[A-Za-z0-9]{16,}$/;
@@ -1949,7 +1949,10 @@
       existing.qty += qty;
       if (uid != null) {
         if (!Array.isArray(existing.uids)) existing.uids = [];
-        if (!existing.uids.includes(uid)) existing.uids.push(uid);
+        // A uid is one physical copy: never store it in two lots (cloud sync from
+        // two devices used to). If another lot already tracks it, this purchase
+        // keeps its qty but gets no uid.
+        if (!existing.uids.includes(uid) && !lots.some((l) => l !== existing && Array.isArray(l.uids) && l.uids.includes(uid))) existing.uids.push(uid);
       }
       saveLots(lots);
       return existing;
@@ -1964,7 +1967,9 @@
       source: source || 'unknown', // 'dom-text' (instant page-text read) or 'api-log:<entryId>' (API poll)
       stats, // { dmg, acc } best-effort DOM read, or null if not captured/not applicable
       statsKey,
-      uids: uid != null ? [uid] : [], // per-copy instance ids in this lot (API path only)
+      // Per-copy instance ids in this lot (API path only). A uid another lot
+      // already tracks is never stored again - see the merge branch above.
+      uids: uid != null && !lots.some((l) => Array.isArray(l.uids) && l.uids.includes(uid)) ? [uid] : [],
       // Who you bought from, straight off the log entry's data.seller. null on
       // the instant DOM path, which never sees one. This is the join key a mug
       // credit matches on.
@@ -1993,6 +1998,10 @@
   // removes a lot, so it cannot affect the purchase-dedup guarantees.
   function annotateLotUid(itemName, unitCost, uid) {
     if (uid == null) return;
+    // One physical copy, one lot: never add a uid that another lot already
+    // tracks. Two devices annotating the same purchase used to put one uid in
+    // two lots (debug export), which makes every later exact match ambiguous.
+    if (lots.some((l) => l.qty > 0 && Array.isArray(l.uids) && l.uids.includes(uid))) return;
     const key = normalize(itemName);
     const price = Math.round(Number(unitCost));
     let target = null;
@@ -2760,6 +2769,51 @@
     if (changed) saveDisposals();
   }
 
+  // Two devices can each log the same purchase (same item, price, roll and
+  // seller) while apart, and cloud sync then brings both copies back, so
+  // Holdings lists the same row twice and counts its cost twice. addLot would
+  // have merged them had they ever been in one storage at the same moment;
+  // this merges them now under exactly its key. Safe by definition: every field
+  // that makes two lots different is part of the key, so a merge only ever joins
+  // lots that are interchangeable. Idempotent.
+  function mergeIdenticalLots() {
+    const byKey = new Map();
+    let changed = false;
+    const keep = [];
+    for (const l of lots) {
+      if (!(Number(l.qty) > 0)) { keep.push(l); continue; }
+      const key = normalize(l.itemName) + '|' + Math.round(l.unitCost) + '|' + (l.statsKey ?? '') + '|' + (l.seller ?? '');
+      const first = byKey.get(key);
+      if (!first) { byKey.set(key, l); keep.push(l); continue; }
+      first.qty = Number(first.qty) + Number(l.qty);
+      if (Array.isArray(l.uids)) {
+        if (!Array.isArray(first.uids)) first.uids = [];
+        for (const u of l.uids) if (!first.uids.includes(u)) first.uids.push(u);
+      }
+      first.mugCredit = (Number(first.mugCredit) || 0) + (Number(l.mugCredit) || 0);
+      if (Array.isArray(l.mugRefs)) {
+        if (!Array.isArray(first.mugRefs)) first.mugRefs = [];
+        for (const r of l.mugRefs) if (!first.mugRefs.includes(r)) first.mugRefs.push(r);
+      }
+      first.ts = Math.min(Number(first.ts) || 0, Number(l.ts) || 0);
+      changed = true;
+    }
+    if (changed) { lots = keep; saveLots(lots); }
+  }
+
+  // Rename lots stored by an older build under a price-polluted name (see
+  // cleanParsedItemName) so a later sale can finally consume them. Rename only,
+  // never merge: a clean lot at the same price may be a separate purchase, and
+  // folding the two could hide one of them. Idempotent.
+  function migratePollutedLotNames() {
+    let changed = false;
+    for (const l of lots) {
+      const clean = cleanParsedItemName(l.itemName);
+      if (clean && clean !== l.itemName) { l.itemName = clean; changed = true; }
+    }
+    if (changed) saveLots(lots);
+  }
+
   ////////////////////////////////////////////////////////////////////////////
   ////  SALES TRACKER (realized profit)
   ////////////////////////////////////////////////////////////////////////////
@@ -3064,6 +3118,172 @@
     const cleanupHost = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     cleanupHost.fliprCleanupOldTrades = cleanupOldTrades;
   } catch (e) { /* page exposure is best-effort */ }
+
+  ////////////////////////////////////////////////////////////////////////////
+  ////  INVENTORY CHECK (holdings vs the real Torn inventory)
+  ////////////////////////////////////////////////////////////////////////////
+  // Read-only preview of holdings that nothing in your Torn inventory backs.
+  // A lot is only consumed by a sale FLIPR actually saw; a sale on another
+  // device, an unparsed trade or an old window leaves the lot behind forever,
+  // and its old cost then skews every profit check.
+  //
+  // Nothing is removed automatically. An item can be missing from inventory for
+  // good reasons - listed on the market or in a bazaar, sitting in an accepted
+  // trade, or in a display case - so this is a preview and the user decides.
+  //
+  // The API reads one category per call (cat=..., each cached 15 min) and every
+  // row is { id, amount, equipped, name, faction_owned, uid }. A category that
+  // fails is skipped and named: lots of a type whose category was not read are
+  // never judged, so "could not read" can never masquerade as "sold".
+  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Armor', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
+  const INVENTORY_CHECK_GAP_MS = 1000; // one call a second, well under Torn's 100/min
+  const INVENTORY_CHECK_MIN_AGE_MS = 60 * 60 * 1000; // a newer lot may be mid-sale or mid-trade
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let inventoryCheckResult = null; // { plan, readCats, failedCats } - drives the remove button
+
+  // Every inventory category FLIPR can name, read page by page. Returns
+  // { rows, readCats, failedCats }: a category counts as read only when every
+  // page of it arrived, so a half-read category is never treated as empty.
+  async function fetchInventoryForCheck(onProgress) {
+    const apiKey = getApiKey();
+    if (!apiKey) throw new Error('Save your Torn API key first.');
+    const rows = [];
+    const readCats = [];
+    const failedCats = [];
+    for (const cat of INVENTORY_CHECK_CATS) {
+      let offset = 0;
+      let complete = false;
+      try {
+        for (let pages = 0; pages < 100; pages++) {
+          const data = await tornApiFetch(`https://api.torn.com/v2/user/inventory?cat=${encodeURIComponent(cat)}&offset=${offset}&limit=250&key=${apiKey}`);
+          const inv = data && data.inventory;
+          // A payload without an items array is not an empty category - treating
+          // it as zero would make every held copy look gone, so fail loudly.
+          if (!inv || !Array.isArray(inv.items)) throw new Error('unexpected response (no items array)');
+          for (const it of inv.items) {
+            if (!it || !it.name || it.faction_owned) continue;
+            rows.push({ name: it.name, uid: it.uid, amount: Number(it.amount) || 1 });
+          }
+          offset += inv.items.length;
+          const total = data._metadata && Number(data._metadata.total);
+          if (!inv.items.length || (Number.isFinite(total) && offset >= total)) { complete = true; break; }
+          await sleepMs(INVENTORY_CHECK_GAP_MS);
+        }
+      } catch (e) {
+        // A key without the inventory selection fails every category the same
+        // way - stop at the first one instead of calling all of them.
+        if (e && e.tornCode === 16) throw e;
+        failedCats.push({ cat, msg: String((e && e.message) || e) });
+        if (onProgress) onProgress(`Could not read ${cat} - ${failedCats[failedCats.length - 1].msg}`);
+        await sleepMs(INVENTORY_CHECK_GAP_MS);
+        continue;
+      }
+      if (complete) readCats.push(cat);
+      if (onProgress) onProgress(`Read ${cat} (${offset} item${offset === 1 ? '' : 's'})`);
+      await sleepMs(INVENTORY_CHECK_GAP_MS);
+    }
+    return { rows, readCats, failedCats };
+  }
+
+  // Pure. Given the inventory rows and the catalog types whose category was read
+  // completely, list the held units nothing backs:
+  //   [{ lotId, itemName, qty, uids, cost }]
+  // A uid in the inventory keeps exactly that copy. Copies with no uid are only
+  // kept while inventory count is left over after the uid-backed ones, oldest
+  // lot first (the same FIFO the sale matcher uses). Lots of an unread type, or
+  // younger than minAgeMs, are never judged.
+  function planInventoryCleanup(lotList, rows, readTypes, minAgeMs) {
+    const typeOf = new Map();
+    for (const [id, n] of Object.entries(itemCatalog.names || {})) {
+      const m = (itemCatalog.meta || {})[id] || {};
+      typeOf.set(normalize(n), String(m.type || '').toLowerCase());
+    }
+    const presentUids = new Set();
+    const invByName = new Map();
+    for (const r of rows || []) {
+      const n = normalize(r && r.name);
+      if (!n) continue;
+      const amt = Math.max(1, Number(r.amount) || 1);
+      if (r.uid != null) presentUids.add(Number(r.uid));
+      invByName.set(n, (invByName.get(n) || 0) + amt);
+    }
+    const cutoff = Date.now() - (Number(minAgeMs) || 0);
+    const groups = new Map();
+    for (const l of lotList || []) {
+      if (!(Number(l.qty) > 0)) continue;
+      const key = normalize(l.itemName);
+      const type = typeOf.get(key);
+      if (!type || !readTypes || !readTypes.has(type)) continue;
+      if (Number(l.ts) > cutoff) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(l);
+    }
+    const out = [];
+    for (const [name, group] of groups) {
+      let invLeft = Math.max(0, invByName.get(name) || 0);
+      const plan = new Map();
+      const add = (l, qty, uids) => {
+        if (!(qty > 0)) return;
+        const p = plan.get(l.id) || { lotId: l.id, itemName: l.itemName, qty: 0, uids: [], cost: 0 };
+        p.qty += qty;
+        for (const u of uids || []) p.uids.push(u);
+        p.cost += qty * Math.max(0, Number(l.unitCost) || 0);
+        plan.set(l.id, p);
+      };
+      // 1. Exact copies: a uid the inventory has is kept, a missing one is not.
+      for (const l of group) {
+        const uids = Array.isArray(l.uids) ? l.uids.filter((u) => u) : [];
+        const missing = uids.filter((u) => !presentUids.has(Number(u)));
+        invLeft = Math.max(0, invLeft - (uids.length - missing.length));
+        if (missing.length) add(l, Math.min(missing.length, Number(l.qty) || 0), missing);
+      }
+      // 2. Copies with no uid: only the surplus above what inventory still backs.
+      const unknown = [];
+      for (const l of group) {
+        const known = Array.isArray(l.uids) ? l.uids.filter((u) => u).length : 0;
+        const n = Math.max(0, (Number(l.qty) || 0) - known);
+        if (n > 0) unknown.push({ l, n });
+      }
+      let stale = unknown.reduce((s, x) => s + x.n, 0) - invLeft;
+      for (const { l, n } of unknown) {
+        if (stale <= 0) break;
+        const take = Math.min(n, stale);
+        add(l, take, []);
+        stale -= take;
+      }
+      for (const p of plan.values()) out.push(p);
+    }
+    return out;
+  }
+
+  // Remove exactly the units the preview listed, with an Undo that puts the whole
+  // holdings array back (a partial take edits a lot in place, so a per-lot undo
+  // would have nothing to re-add).
+  function applyInventoryCleanup() {
+    const plan = (inventoryCheckResult && inventoryCheckResult.plan) || [];
+    if (!plan.length) return 0;
+    const before = JSON.parse(JSON.stringify(lots));
+    let units = 0;
+    for (const p of plan) {
+      const lot = lots.find((l) => l.id === p.lotId);
+      if (!lot) continue;
+      if (p.uids.length) {
+        const drop = new Set(p.uids.map(Number));
+        lot.uids = (lot.uids || []).filter((u) => !drop.has(Number(u)));
+      }
+      lot.qty = Math.max(0, (Number(lot.qty) || 0) - p.qty);
+      units += p.qty;
+    }
+    lots = lots.filter((l) => Number(l.qty) > 0);
+    saveLots(lots);
+    renderAll();
+    showToast(`Removed ${units} stale unit${units === 1 ? '' : 's'} from Holdings`, () => {
+      lots = before;
+      saveLots(lots);
+      renderAll();
+    });
+    return units;
+  }
 
   ////////////////////////////////////////////////////////////////////////////
   ////  BREAK-EVEN GUARD
@@ -4121,6 +4341,9 @@
             <input type="number" id="flipr-min-buy-price" class="flipr-input-price" min="0" step="1" inputmode="numeric" placeholder="0" autocomplete="off">
           </div>
           <div class="flipr-hint">Buys cheaper than this are not recorded. 0 = record everything.</div>
+          <button type="button" id="flipr-inventory-check" class="flipr-btn">Check holdings against inventory</button>
+          <div id="flipr-inventory-status" class="flipr-hint"></div>
+          <div id="flipr-inventory-list" class="flipr-hint"></div>
         </div>
         <div class="flipr-section">
           <h4>Notifications</h4>
@@ -4778,6 +5001,71 @@
   };
   minBuyInput.addEventListener('change', commitMinBuyPrice);
   minBuyInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); minBuyInput.blur(); } });
+
+  // Inventory check: a read-only preview (see planInventoryCleanup), then an
+  // explicit remove button. Never runs on its own - each run is up to a dozen
+  // API calls, all cached 15 min by Torn.
+  const inventoryBtn = $('#flipr-inventory-check');
+  const inventoryStatusEl = $('#flipr-inventory-status');
+  const inventoryListEl = $('#flipr-inventory-list');
+  function renderInventoryCheck() {
+    if (!inventoryStatusEl || !inventoryListEl) return;
+    inventoryListEl.textContent = '';
+    const r = inventoryCheckResult;
+    if (!r) { inventoryStatusEl.textContent = ''; return; }
+    const missed = r.failedCats.length ? ` Could not read: ${r.failedCats.map((x) => x.cat).join(', ')}.` : '';
+    if (!r.plan.length) {
+      inventoryStatusEl.textContent = `Holdings match your inventory (${r.readCats.length} categories read).${missed}`;
+      return;
+    }
+    const units = r.plan.reduce((s, p) => s + p.qty, 0);
+    const cost = r.plan.reduce((s, p) => s + p.cost, 0);
+    inventoryStatusEl.textContent = `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found in inventory (${r.readCats.length} categories read).${missed}`;
+    const rows = r.plan.slice().sort((a, b) => b.cost - a.cost);
+    for (const p of rows.slice(0, 12)) {
+      const d = document.createElement('div');
+      d.textContent = `${p.qty}\u00D7 ${p.itemName} - ${money(p.cost)}`;
+      inventoryListEl.appendChild(d);
+    }
+    if (rows.length > 12) {
+      const d = document.createElement('div');
+      d.textContent = `...and ${rows.length - 12} more lot${rows.length - 12 === 1 ? '' : 's'}`;
+      inventoryListEl.appendChild(d);
+    }
+    const note = document.createElement('div');
+    note.textContent = 'These may be listed, in a trade or in a display case - remove only what you know is gone.';
+    inventoryListEl.appendChild(note);
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'flipr-btn';
+    removeBtn.textContent = `Remove ${units} unit${units === 1 ? '' : 's'} from Holdings`;
+    removeBtn.addEventListener('click', () => {
+      if (!confirm(`Remove ${units} unit${units === 1 ? '' : 's'} (${money(cost)}) from Holdings?\n\nOnly if you know they are gone: listed items, trades in progress and display cases are not in your inventory either.`)) return;
+      applyInventoryCleanup();
+      inventoryCheckResult = null;
+      renderInventoryCheck();
+    });
+    inventoryListEl.appendChild(removeBtn);
+  }
+  if (inventoryBtn) inventoryBtn.addEventListener('click', async () => {
+    if (inventoryBtn.disabled) return;
+    inventoryBtn.disabled = true;
+    inventoryCheckResult = null;
+    renderInventoryCheck();
+    inventoryStatusEl.textContent = 'Reading inventory...';
+    try {
+      const { rows, readCats, failedCats } = await fetchInventoryForCheck((msg) => { inventoryStatusEl.textContent = msg; });
+      const readTypes = new Set(readCats.map((c) => c.toLowerCase()));
+      inventoryCheckResult = { plan: planInventoryCleanup(lots, rows, readTypes, INVENTORY_CHECK_MIN_AGE_MS), readCats, failedCats };
+      renderInventoryCheck();
+    } catch (e) {
+      inventoryStatusEl.textContent = (e && e.tornCode === 16)
+        ? 'Your API key cannot read your inventory. Make a new FLIPR key (the link in the API key section adds the inventory selection) and save it below.'
+        : String((e && e.message) || e);
+    } finally {
+      inventoryBtn.disabled = false;
+    }
+  });
 
   $('#flipr-manual-scan').checked = settings.manualScan;
   $('#flipr-manual-scan').addEventListener('change', (e) => {
@@ -7173,6 +7461,8 @@
   migrateLegacyPointsLots();
   seedSellBench();
   migrateMuseumDisposalsToPoints();
+  mergeIdenticalLots();
+  migratePollutedLotNames();
   renderAll();
 
   ////////////////////////////////////////////////////////////////////////////
@@ -7355,7 +7645,12 @@
   // atMs: when the purchase happened (the log entry's time on the API path; now for
   // an on-page sighting). Tickets are matched on it - see consumeTicket.
   function logPurchaseIfNew(itemName, qty, unitCost, source, stats, uid, seller, atMs) {
-    itemName = String(itemName || '').trim();
+    // A DOM-captured name can carry the price ("Xanax at $748,361 each") when the
+    // lazy name group swallowed the "$X each" that sits before the seller clause.
+    // A lot stored under that name can NEVER match a sale - Torn logs the clean
+    // name - so it would sit in Holdings forever with its old cost. Clean it here,
+    // the one funnel every purchase path goes through.
+    itemName = cleanParsedItemName(itemName);
     qty = Number(qty);
     unitCost = Number(unitCost);
     if (!itemName || !(qty > 0) || !(unitCost >= 0)) return;
@@ -7573,6 +7868,22 @@
   // total either matches identically (so the guard catches the re-render) or does
   // not match at all (so the corrupted sighting is dropped) - either way, no re-log.
   const PURCHASE_LINE_EXTRACT_RE = /you bought[^]*?total of\s*\$\s*\d{1,3}(?:,\d{3})*(?![\d,])/gi;
+
+  // The inline confirmations can put the price BEFORE the seller clause
+  // ("You bought 21x Xanax at $748,361 each from Brafy's bazaar for a total of
+  // $15,715,581"), and the lazy item-name capture then swallows "at $748,361
+  // each" into the name. That is not cosmetic: the stored lot is keyed by name,
+  // so the sale of that Xanax (clean name) never matches it and the holding is
+  // stuck forever at its old cost. No real Torn item name contains "$", so a
+  // trailing price phrase is always noise. Applied to every captured name.
+  function cleanParsedItemName(name) {
+    let n = String(name || '').trim();
+    for (;;) {
+      const cleaned = n.replace(/\s+(?:at|for)\s*\$\s*[\d,]+(?:\.\d+)?\s*(?:each)?\s*$/i, '').trim();
+      if (cleaned === n || !cleaned) return n;
+      n = cleaned;
+    }
+  }
 
   // Diagnostic capture mirroring lastPollDebug.skipped for the API-log
   // path: any "you bought" text that reached here without matching a
@@ -8400,11 +8711,21 @@ yasukuni sword|65|70|49|54
       // x1"), then read "Name x10" / "10x Name"; a bare name is one non-stackable copy.
       const core = t.replace(/\s*\$[\d,]+(?:\.\d+)?$/, '').trim();
       if (!core) continue;
+      // A weapon/armour row carries the same bonus icons as a bazaar card, so read
+      // its stats when the markup has them: a later trade sale can then match the
+      // exact copy instead of falling back to FIFO. Best effort - null when absent.
+      const rowNode = (r.closest && (r.closest('.item') || r.closest('.cont'))) || r.parentElement || r;
+      const rowStats = readCardStats(rowNode);
+      const addItem = (name, qty) => {
+        const row = { name, qty };
+        if (rowStats) row.stats = rowStats;
+        items.push(row);
+      };
       let im = core.match(/^(.+?)\s*x\s*([\d,]+)$/i);
-      if (im) { items.push({ name: im[1].trim(), qty: Number(im[2].replace(/,/g, '')) || 1 }); continue; }
+      if (im) { addItem(im[1].trim(), Number(im[2].replace(/,/g, '')) || 1); continue; }
       im = core.match(/^([\d,]+)\s*x\s+(.+)$/i);
-      if (im) { items.push({ name: im[2].trim(), qty: Number(im[1].replace(/,/g, '')) || 1 }); continue; }
-      items.push({ name: core, qty: 1 });
+      if (im) { addItem(im[2].trim(), Number(im[1].replace(/,/g, '')) || 1); continue; }
+      addItem(core, 1);
     }
     // Fallback if the money label wasn't inside a .name element for some layout.
     // "No money in trade" counts too: it is Torn's money line for an item-only side,
@@ -8603,11 +8924,15 @@ yasukuni sword|65|70|49|54
     // SELL: I gave exactly one item type and got money for it (a trade has no tax).
     if (mine.items.length === 1 && mine.money === 0 && theirs.money > 0 && theirs.items.length === 0) {
       const it = mine.items[0];
-      recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds);
+      // Prefer the copies whose roll matches the trade row, so the profit is
+      // booked against the copy that actually left: FIFO by name is only a guess
+      // for unique weapons/armour, where each copy has its own cost.
+      const prefer = it.stats ? (lot) => (lot.statsKey ?? null) === statsKeyOf(it.stats) : undefined;
+      recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds, null, prefer);
       markTradeProcessed(tradeId);
       recordTradeAttempt(tradeId, 'recorded-sale', { item: it.name, qty: it.qty });
       renderAll();
-      showToast(`FLIPR logged trade sale: ${it.qty}\\u00D7 ${it.name} for ${money(theirs.money)} (no tax)`);
+      showToast(`FLIPR logged trade sale: ${it.qty}\u00D7 ${it.name} for ${money(theirs.money)} (no tax)`);
       return;
     }
 
