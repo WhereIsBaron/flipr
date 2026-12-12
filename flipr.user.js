@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.3
+// @version      2.56.4
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.3';
+  const SCRIPT_VERSION = '2.56.4';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1480,6 +1480,21 @@
   const cloudDocPath = (uid) => `projects/${CLOUD_PROJECT_ID}/databases/(default)/documents/flipr_users/${uid}`;
   const cloudDocUrl = (uid) => `https://firestore.googleapis.com/v1/${cloudDocPath(uid)}`;
   const cloudCommitUrl = () => `https://firestore.googleapis.com/v1/projects/${CLOUD_PROJECT_ID}/databases/(default)/documents:commit`;
+  // Firestore refuses a document over 1 MiB with a bare 400, which reaches the
+  // player as an unexplained "cloud write failed (400)". Check before sending, and
+  // put the size + Firestore's own reason into every refusal.
+  const CLOUD_MAX_CHARS = 900 * 1024;
+  function cloudErrorDetail(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return '';
+    try {
+      const j = JSON.parse(raw);
+      const m = j && j.error && j.error.message;
+      if (m) return String(m);
+    } catch (e) { /* not JSON */ }
+    return raw.length > 200 ? raw.slice(0, 200) + '...' : raw;
+  }
+  const cloudKb = (n) => Math.round(n / 1024) + ' KB';
   // The debug upload lands in its OWN collection, one doc per verified Torn/Firebase
   // uid, overwritten on every send. Separate from flipr_users so a debug send can
   // never touch (or restore) the user's synced data, and one doc keeps retention
@@ -1578,14 +1593,30 @@
     // `update` with no updateMask = full overwrite + create-if-absent (Firestore
     // commit semantics), i.e. the exact set-the-whole-snapshot we want.
     const body = JSON.stringify({ writes: [{ update: writeDoc }] });
+    if (body.length > CLOUD_MAX_CHARS) {
+      // Leave the size breakdown in Diag (it rides the next, small debug send) so
+      // the heavy key is known without guessing.
+      try {
+        Diag.note('cloudTooLarge', Object.entries(snap)
+          .map(([k, v]) => [k, String(v).length]).sort((a, b) => b[1] - a[1]).slice(0, 4)
+          .map(([k, n]) => k + '=' + cloudKb(n)).join(' '));
+      } catch (e) { /* diagnostics never block a write */ }
+      throw new Error(`too much data to sync (${cloudKb(body.length)}, Firestore allows about 1 MB): nothing was sent`);
+    }
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
-    if (r.status !== 200) throw new Error('cloud write failed (' + r.status + ')');
+    if (r.status !== 200) {
+      const why = cloudErrorDetail(r.text);
+      throw new Error('cloud write failed (' + r.status + ')' + (why ? ': ' + why : '') + ' [' + cloudKb(body.length) + ']');
+    }
   }
   async function cloudFsDelete(uid) {
     const t = await cloudEnsureToken();
     const body = JSON.stringify({ writes: [{ delete: cloudDocPath(uid) }] });
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
-    if (r.status !== 200) throw new Error('cloud delete failed (' + r.status + ')');
+    if (r.status !== 200) {
+      const why = cloudErrorDetail(r.text);
+      throw new Error('cloud delete failed (' + r.status + ')' + (why ? ': ' + why : ''));
+    }
   }
 
   // One debug upload = one full overwrite of flipr_debug/<uid>. Same commit shape
@@ -1610,7 +1641,10 @@
     };
     const body = JSON.stringify({ writes: [{ update: writeDoc }] });
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
-    if (r.status !== 200) throw new Error('debug upload failed (' + r.status + ')');
+    if (r.status !== 200) {
+      const why = cloudErrorDetail(r.text);
+      throw new Error('debug upload failed (' + r.status + ')' + (why ? ': ' + why : ''));
+    }
   }
   async function debugFsDelete(uid) {
     const t = await cloudEnsureToken();
