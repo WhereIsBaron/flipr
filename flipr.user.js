@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.9
+// @version      2.56.10
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.9';
+  const SCRIPT_VERSION = '2.56.10';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3135,11 +3135,11 @@
   // row is { id, amount, equipped, name, faction_owned, uid }. A category that
   // fails is skipped and named: lots of a type whose category was not read are
   // never judged, so "could not read" can never masquerade as "sold".
-  // 'Armor' is rejected by the API (error 21, confirmed from a live run
-  // 2026-12-12), so the armour slot asks for 'Armour' (Torn mixes the spellings)
-  // and 'Other' (a catch-all). Which category really holds a type is decided by
-  // the rows, not by these names - see planInventoryCleanup.
-  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Armour', 'Other', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
+  // 'Armor' and 'Armour' are both rejected by the API (error 21, confirmed from
+  // live runs 2026-12-12), so no armour category is requested by name: armour is
+  // covered when an armour item comes back from one of these categories, which
+  // planInventoryCleanup decides from the rows themselves.
+  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Other', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
   const INVENTORY_CHECK_GAP_MS = 1000; // one call a second, well under Torn's 100/min
   const INVENTORY_CHECK_MIN_AGE_MS = 60 * 60 * 1000; // a newer lot may be mid-sale or mid-trade
   const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
