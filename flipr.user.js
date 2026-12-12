@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.4
+// @version      2.56.5
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.4';
+  const SCRIPT_VERSION = '2.56.5';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1479,11 +1479,15 @@
 
   const cloudDocPath = (uid) => `projects/${CLOUD_PROJECT_ID}/databases/(default)/documents/flipr_users/${uid}`;
   const cloudDocUrl = (uid) => `https://firestore.googleapis.com/v1/${cloudDocPath(uid)}`;
+  const cloudChunkPath = (uid, i) => `${cloudDocPath(uid)}/chunks/${i}`;
   const cloudCommitUrl = () => `https://firestore.googleapis.com/v1/projects/${CLOUD_PROJECT_ID}/databases/(default)/documents:commit`;
-  // Firestore refuses a document over 1 MiB with a bare 400, which reaches the
-  // player as an unexplained "cloud write failed (400)". Check before sending, and
-  // put the size + Firestore's own reason into every refusal.
-  const CLOUD_MAX_CHARS = 900 * 1024;
+  const cloudBatchGetUrl = () => `https://firestore.googleapis.com/v1/projects/${CLOUD_PROJECT_ID}/databases/(default)/documents:batchGet`;
+  // A Firestore document is capped at 1 MiB, which a heavy account (thousands of
+  // open lots) passes easily. A COMMIT is not capped like that, so a big snapshot
+  // is split into chunk documents written together with its manifest in ONE
+  // atomic commit: a reader can never see half a snapshot.
+  const CLOUD_CHUNK_CHARS = 700 * 1024; // per document, with room under 1 MiB for the wrapper
+  const CLOUD_MAX_REQUEST_CHARS = 8 * 1024 * 1024; // under Firestore's 10 MiB write request cap
   function cloudErrorDetail(text) {
     const raw = String(text || '').trim();
     if (!raw) return '';
@@ -1567,6 +1571,11 @@
     return cloudIdToken;
   }
 
+  // Chunk documents the last read/write saw, so a shrinking snapshot can delete its
+  // leftovers. A stale chunk is unreadable anyway (the manifest names the count), it
+  // would just cost space.
+  let cloudKnownChunks = 0;
+
   async function cloudFsGet(uid) {
     const t = await cloudEnsureToken();
     const r = await cloudRequest('GET', cloudDocUrl(uid), { Authorization: 'Bearer ' + t });
@@ -1574,49 +1583,114 @@
     if (r.status !== 200) throw new Error('cloud read failed (' + r.status + ')');
     const fields = (JSON.parse(r.text || '{}').fields) || {};
     if (!fields.data) return null;
-    return {
-      data: cloudFromFs(fields.data) || {},
-      updatedAt: fields.updatedAt ? Number(cloudFromFs(fields.updatedAt)) : 0,
-    };
+    const updatedAt = fields.updatedAt ? Number(cloudFromFs(fields.updatedAt)) : 0;
+    const data = cloudFromFs(fields.data) || {};
+    // Chunked snapshot (see CLOUD_CHUNK_CHARS): the manifest only says how many
+    // chunks there are; each chunk is a plain string and they rejoin into the JSON.
+    if (data.__chunked) {
+      const n = Number(data.n) || 0;
+      if (!(n > 0)) throw new Error('cloud snapshot is incomplete (bad manifest)');
+      const br = await cloudRequest('POST', cloudBatchGetUrl(),
+        { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
+        JSON.stringify({ documents: Array.from({ length: n }, (_, i) => cloudChunkPath(uid, i)) }));
+      if (br.status !== 200) throw new Error('cloud read failed (' + br.status + ')');
+      const docs = JSON.parse(br.text || '[]');
+      const parts = [];
+      for (let i = 0; i < n; i++) {
+        const f = docs[i] && docs[i].found && docs[i].found.fields;
+        // Never return a partial snapshot: the caller could adopt it, or push its
+        // own data over a good one.
+        if (!f || !f.data) throw new Error(`cloud snapshot is incomplete (chunk ${i + 1} of ${n} missing)`);
+        parts.push(cloudFromFs(f.data));
+      }
+      cloudKnownChunks = n;
+      return { data: JSON.parse(parts.join('')), updatedAt };
+    }
+    // Original one-document format (a map of storage key -> string), still written
+    // for small snapshots so older FLIPR versions keep reading it.
+    cloudKnownChunks = 0;
+    return { data, updatedAt };
   }
-  async function cloudFsSet(uid, snap, updatedAt) {
+  async function cloudFsSet(uid, snap, updatedAt, forceSingle) {
     const t = await cloudEnsureToken();
-    const writeDoc = {
-      name: cloudDocPath(uid),
-      fields: {
-        data: cloudToFs(snap),
-        updatedAt: cloudToFs(updatedAt),
-        playerId: cloudToFs(String((cloudLoadAuth() || {}).playerId || '')),
-        v: cloudToFs(1),
-      },
-    };
-    // `update` with no updateMask = full overwrite + create-if-absent (Firestore
-    // commit semantics), i.e. the exact set-the-whole-snapshot we want.
-    const body = JSON.stringify({ writes: [{ update: writeDoc }] });
-    if (body.length > CLOUD_MAX_CHARS) {
-      // Leave the size breakdown in Diag (it rides the next, small debug send) so
-      // the heavy key is known without guessing.
+    const playerId = String((cloudLoadAuth() || {}).playerId || '');
+    const text = JSON.stringify(snap);
+    const chunked = !forceSingle && text.length > CLOUD_CHUNK_CHARS;
+    const writes = [];
+    let n = 0;
+    if (!chunked) {
+      writes.push({ update: {
+        name: cloudDocPath(uid),
+        fields: {
+          data: cloudToFs(snap),
+          updatedAt: cloudToFs(updatedAt),
+          playerId: cloudToFs(playerId),
+          v: cloudToFs(1),
+        },
+      } });
+      for (let i = 0; i < cloudKnownChunks; i++) writes.push({ delete: cloudChunkPath(uid, i) });
+    } else {
+      const parts = [];
+      // Split by code units, but never between a surrogate pair: half a pair would
+      // not survive the UTF-8 trip through Firestore.
+      for (let i = 0; i < text.length;) {
+        let end = Math.min(i + CLOUD_CHUNK_CHARS, text.length);
+        if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+        parts.push(text.slice(i, end));
+        i = end;
+      }
+      n = parts.length;
+      parts.forEach((p, i) => writes.push({ update: { name: cloudChunkPath(uid, i), fields: { data: cloudToFs(p) } } }));
+      writes.push({ update: {
+        name: cloudDocPath(uid),
+        fields: {
+          // A manifest, not data: __chunked can never collide with a flipr_* key.
+          data: cloudToFs({ __chunked: 1, n }),
+          updatedAt: cloudToFs(updatedAt),
+          playerId: cloudToFs(playerId),
+          v: cloudToFs(2),
+        },
+      } });
+      for (let i = n; i < cloudKnownChunks; i++) writes.push({ delete: cloudChunkPath(uid, i) });
+    }
+    // `update` with no updateMask = full overwrite + create-if-absent (commit
+    // semantics), and every write in one commit applies atomically.
+    const body = JSON.stringify({ writes });
+    if (body.length > CLOUD_MAX_REQUEST_CHARS) {
       try {
         Diag.note('cloudTooLarge', Object.entries(snap)
           .map(([k, v]) => [k, String(v).length]).sort((a, b) => b[1] - a[1]).slice(0, 4)
-          .map(([k, n]) => k + '=' + cloudKb(n)).join(' '));
+          .map(([k, len]) => k + '=' + cloudKb(len)).join(' '));
       } catch (e) { /* diagnostics never block a write */ }
-      throw new Error(`too much data to sync (${cloudKb(body.length)}, Firestore allows about 1 MB): nothing was sent`);
+      throw new Error(`too much data to sync (${cloudKb(body.length)}, the limit is ${cloudKb(CLOUD_MAX_REQUEST_CHARS)}): nothing was sent`);
     }
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
+    if (r.status === 403 && chunked) {
+      // The chunks subcollection is not allowed yet (its Firestore rule is a
+      // separate deploy). Fall back to the original single document: it works up
+      // to 1 MiB and fails with a clear reason above it, exactly as before.
+      cloudKnownChunks = 0;
+      return cloudFsSet(uid, snap, updatedAt, true);
+    }
     if (r.status !== 200) {
       const why = cloudErrorDetail(r.text);
       throw new Error('cloud write failed (' + r.status + ')' + (why ? ': ' + why : '') + ' [' + cloudKb(body.length) + ']');
     }
+    cloudKnownChunks = n;
   }
   async function cloudFsDelete(uid) {
+    // Chunks are separate documents: read the manifest first so none are orphaned.
+    try { await cloudFsGet(uid); } catch (e) { /* delete what is known anyway */ }
     const t = await cloudEnsureToken();
-    const body = JSON.stringify({ writes: [{ delete: cloudDocPath(uid) }] });
+    const writes = [{ delete: cloudDocPath(uid) }];
+    for (let i = 0; i < cloudKnownChunks; i++) writes.push({ delete: cloudChunkPath(uid, i) });
+    const body = JSON.stringify({ writes });
     const r = await cloudRequest('POST', cloudCommitUrl(), { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, body);
     if (r.status !== 200) {
       const why = cloudErrorDetail(r.text);
       throw new Error('cloud delete failed (' + r.status + ')' + (why ? ': ' + why : ''));
     }
+    cloudKnownChunks = 0;
   }
 
   // One debug upload = one full overwrite of flipr_debug/<uid>. Same commit shape
