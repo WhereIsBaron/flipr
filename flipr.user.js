@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.7
+// @version      2.56.8
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.7';
+  const SCRIPT_VERSION = '2.56.8';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3153,33 +3153,48 @@
     for (const cat of INVENTORY_CHECK_CATS) {
       let offset = 0;
       let complete = false;
-      try {
-        for (let pages = 0; pages < 100; pages++) {
-          const data = await tornApiFetch(`https://api.torn.com/v2/user/inventory?cat=${encodeURIComponent(cat)}&offset=${offset}&limit=250&key=${apiKey}`);
-          const inv = data && data.inventory;
-          // A payload without an items array is not an empty category - treating
-          // it as zero would make every held copy look gone, so fail loudly.
-          if (!inv || !Array.isArray(inv.items)) throw new Error('unexpected response (no items array)');
-          for (const it of inv.items) {
-            if (!it || !it.name || it.faction_owned) continue;
-            rows.push({ name: it.name, uid: it.uid, amount: Number(it.amount) || 1 });
+      let catRows = [];
+      let lastErr = null;
+      // One retry: a network blip (or a rate limit) on a single page used to drop
+      // the whole category, and a dropped category means its items are never
+      // judged. Rows are buffered per attempt, so a retry cannot double-count a
+      // page that was already read.
+      for (let attempt = 0; attempt < 2 && !complete; attempt++) {
+        offset = 0;
+        catRows = [];
+        try {
+          for (let pages = 0; pages < 100; pages++) {
+            const data = await tornApiFetch(`https://api.torn.com/v2/user/inventory?cat=${encodeURIComponent(cat)}&offset=${offset}&limit=250&key=${apiKey}`);
+            const inv = data && data.inventory;
+            // A payload without an items array is not an empty category - treating
+            // it as zero would make every held copy look gone, so fail loudly.
+            if (!inv || !Array.isArray(inv.items)) throw new Error('unexpected response (no items array)');
+            for (const it of inv.items) {
+              if (!it || !it.name || it.faction_owned) continue;
+              catRows.push({ name: it.name, uid: it.uid, amount: Number(it.amount) || 1 });
+            }
+            offset += inv.items.length;
+            const total = data._metadata && Number(data._metadata.total);
+            if (!inv.items.length || (Number.isFinite(total) && offset >= total)) { complete = true; break; }
+            await sleepMs(INVENTORY_CHECK_GAP_MS);
           }
-          offset += inv.items.length;
-          const total = data._metadata && Number(data._metadata.total);
-          if (!inv.items.length || (Number.isFinite(total) && offset >= total)) { complete = true; break; }
+          lastErr = null;
+        } catch (e) {
+          // A key without the inventory selection fails every category the same
+          // way - stop at the first one instead of calling all of them.
+          if (e && e.tornCode === 16) throw e;
+          lastErr = e;
           await sleepMs(INVENTORY_CHECK_GAP_MS);
         }
-      } catch (e) {
-        // A key without the inventory selection fails every category the same
-        // way - stop at the first one instead of calling all of them.
-        if (e && e.tornCode === 16) throw e;
-        failedCats.push({ cat, msg: String((e && e.message) || e) });
-        if (onProgress) onProgress(`Could not read ${cat} - ${failedCats[failedCats.length - 1].msg}`);
-        await sleepMs(INVENTORY_CHECK_GAP_MS);
-        continue;
       }
-      if (complete) readCats.push(cat);
-      if (onProgress) onProgress(`Read ${cat} (${offset} item${offset === 1 ? '' : 's'})`);
+      if (complete) {
+        for (const r of catRows) rows.push(r);
+        readCats.push(cat);
+        if (onProgress) onProgress(`Read ${cat} (${offset} item${offset === 1 ? '' : 's'})`);
+      } else {
+        failedCats.push({ cat, msg: String((lastErr && lastErr.message) || lastErr || 'incomplete read') });
+        if (onProgress) onProgress(`Could not read ${cat} - ${failedCats[failedCats.length - 1].msg}`);
+      }
       await sleepMs(INVENTORY_CHECK_GAP_MS);
     }
     return { rows, readCats, failedCats };
@@ -5013,7 +5028,7 @@
     inventoryListEl.textContent = '';
     const r = inventoryCheckResult;
     if (!r) { inventoryStatusEl.textContent = ''; return; }
-    const missed = r.failedCats.length ? ` Could not read: ${r.failedCats.map((x) => x.cat).join(', ')}.` : '';
+    const missed = r.failedCats.length ? ` Could not read: ${r.failedCats.map((x) => `${x.cat} (${x.msg})`).join(', ')}.` : '';
     if (!r.plan.length) {
       inventoryStatusEl.textContent = `Holdings match your inventory (${r.readCats.length} categories read).${missed}`;
       return;
