@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.5
+// @version      2.56.6
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.5';
+  const SCRIPT_VERSION = '2.56.6';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -175,6 +175,12 @@
   const DEBUG_UPLOAD_COLLECTION = 'flipr_debug';
   const DEBUG_UPLOAD_AUTO_MIN_GAP_MS = 60 * 60 * 1000; // auto sends at most once an hour
   const DEBUG_UPLOAD_MAX_CHARS = 900 * 1024; // Firestore caps one document at 1 MiB
+  // A full debug send carries whole holdings/sales ledgers, which for a big account
+  // are megabytes - far past the one-document cap. Only row-level data from the last
+  // day goes out; the small aggregate ledgers stay complete.
+  const DEBUG_FULL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  // ...and a row cap on top, newest kept, so even a huge single day stays one document.
+  const DEBUG_FULL_MAX_ROWS = 1000;
   // The user data that syncs across devices (full-snapshot, newest-device-wins).
   // Deliberately EXCLUDES the API key (flipr_api_key) and the regenerating daily
   // item-name cache (flipr_item_catalog_v1).
@@ -3208,7 +3214,13 @@
       const proceeds = Number(d.cost_total ?? (d.cost_each != null ? d.cost_each * totalQty : NaN));
       if (!Number.isFinite(proceeds)) return null;
       const fee = market === 'item' ? Number(d.fee) || 0 : 0;
-      if (items.length > 1) log('sale entry has multiple item ids, folding to first', entry.id, items);
+      if (items.length > 1) {
+        // Counted in the durable diagnostics too: this fold leaves the other items'
+        // lots behind (their qty is booked against items[0]), so an export can prove
+        // whether Torn ever really emits a multi-item sell entry.
+        Diag.bump('saleMultiItem');
+        log('sale entry has multiple item ids, folding to first', entry.id, items);
+      }
       // items[0].uid enables exact per-copy basis matching (null for stackables).
       rec = recordSale(resolveItemName(items[0].id), totalQty, proceeds, fee, market, ts, items[0].uid, undefined, entry.id);
     }
@@ -4213,10 +4225,10 @@
           <div class="flipr-opt">
             <label class="flipr-checkbox-row">
               <input type="checkbox" id="flipr-debug-upload-full">
-              Include my holdings and sales in manual sends
+              Include my holdings and sales (last day) in manual sends
             </label>
           </div>
-          <div class="flipr-hint">Uploads go to the same private database as Cloud sync, keyed to your Torn ID: diagnostics only by default, and the extra holdings/sales data only if you tick the second box. Auto sends are always diagnostics only, at most once an hour.</div>
+          <div class="flipr-hint">Uploads go to the same private database as Cloud sync, keyed to your Torn ID: diagnostics only by default, and the extra holdings/sales data (the last day only) only if you tick the second box. Auto sends are always diagnostics only, at most once an hour.</div>
           <button class="flipr-btn flipr-btn-block" id="flipr-debug-upload-btn">Send debug to The_Baron</button>
           <button class="flipr-btn flipr-btn-danger flipr-btn-block" id="flipr-debug-upload-delete" style="display:none;">Delete my uploaded debug data</button>
           <div id="flipr-debug-upload-status" class="flipr-holding-meta"></div>
@@ -5344,8 +5356,33 @@
   //            'diag', so an error can never silently upload someone's books.
   // Consent lives in the device-local DEBUG_UPLOAD_KEY (never synced), and
   // nothing is sent unless the user ticked or tapped: same bar as cloud sync.
+  // Row-level debug data from the last day only. `r.ts` is milliseconds in every row
+  // type (lots, points lots, disposals, sale rows), so one cutoff covers them all.
+  // `max` keeps the newest rows when a single day is huge: the upload must stay one
+  // Firestore document, and the newest rows are the ones worth debugging.
+  function recentDebugRows(rows, cutoff, max) {
+    const kept = (Array.isArray(rows) ? rows : []).filter((r) => (Number(r && r.ts) || 0) >= cutoff);
+    if (!max || kept.length <= max) return kept;
+    return kept.sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0)).slice(0, max);
+  }
+
   function buildDebugUploadPayload(kind) {
-    if (kind === 'full') return buildDebugExport();
+    if (kind === 'full') {
+      const full = buildDebugExport();
+      const cutoff = Date.now() - DEBUG_FULL_MAX_AGE_MS;
+      full.lots = recentDebugRows(full.lots, cutoff, DEBUG_FULL_MAX_ROWS);
+      full.pointsLots = recentDebugRows(full.pointsLots, cutoff, DEBUG_FULL_MAX_ROWS);
+      full.pointsLotsDetail = recentDebugRows(full.pointsLotsDetail, cutoff, DEBUG_FULL_MAX_ROWS);
+      const disposalRows = recentDebugRows(full.disposals.records, cutoff, DEBUG_FULL_MAX_ROWS);
+      full.disposals = { count: disposalRows.length, totalCount: full.disposals.count, records: disposalRows };
+      full.salesRecent = recentDebugRows(full.salesRecent, cutoff);
+      // Holdings is a grouped view of lots with no timestamps of its own: keep only
+      // the items whose lots are still in the payload so the two cannot disagree.
+      const kept = new Set(full.lots.map((l) => normalize(l.itemName)));
+      if (Array.isArray(full.holdings)) full.holdings = full.holdings.filter((h) => kept.has(normalize(h && h.itemName)));
+      full.trimmedTo = `last 24h of lots, points lots, disposals and sale rows, newest ${DEBUG_FULL_MAX_ROWS} per list; holdings follows lots`;
+      return full;
+    }
     return {
       scriptVersion: SCRIPT_VERSION,
       exportedAt: new Date().toISOString(),
@@ -5384,7 +5421,7 @@
       await debugFsSet(a.uid, kind, text);
       // A manual send can sign in, so the delete button may have been hidden at init.
       try { const del = $('#flipr-debug-upload-delete'); if (del) del.style.display = ''; } catch (e) { /* panel gone */ }
-      say(kind === 'full' ? 'Sent (diagnostics + holdings/sales).' : 'Sent (diagnostics only).');
+      say(kind === 'full' ? 'Sent (diagnostics + the last day of holdings/sales).' : 'Sent (diagnostics only).');
       return true;
     } catch (e) {
       say('Not sent: ' + (e && e.message ? e.message : 'failed'));
@@ -5433,7 +5470,7 @@
     });
     if (full) full.addEventListener('change', () => {
       const p = debugUploadPrefs(); p.full = full.checked; saveDebugUploadPrefs(p);
-      say(full.checked ? 'Manual sends will include holdings and sales.' : 'Manual sends will be diagnostics only.');
+      say(full.checked ? 'Manual sends will include the last day of holdings and sales.' : 'Manual sends will be diagnostics only.');
     });
     if (btn) btn.addEventListener('click', async () => {
       if (btn.disabled) return;
@@ -8318,9 +8355,13 @@ yasukuni sword|65|70|49|54
   // self-name match failing (every live trade logged nothing - the bug the probe found).
   function parseTradeSide(userEl, knownNames) {
     const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    // Drop the value-toggle label FIRST: on accepted trades the name reads
+    // "<name>'s items traded Hide item values", and with the order reversed the
+    // possessive suffix is no longer at the end, so the name came through as
+    // "<name>'s items traded" and the self-vs-side match could fail.
     const stripName = (s) => clean(s)
-      .replace(/'s items traded\s*$/i, '')            // legacy header format
       .replace(/\s*(?:hide|show) item values\s*$/i, '') // current value-toggle control
+      .replace(/'s items traded\s*$/i, '')            // legacy header format
       .trim();
 
     // Name: prefer the element whose stripped text IS one of the known traders; fall
@@ -8366,9 +8407,15 @@ yasukuni sword|65|70|49|54
       items.push({ name: core, qty: 1 });
     }
     // Fallback if the money label wasn't inside a .name element for some layout.
+    // "No money in trade" counts too: it is Torn's money line for an item-only side,
+    // and that line is the render marker (`resolved`), so a side whose line sits in a
+    // different element stayed "unresolved" forever and the trade never logged
+    // (debug export: tradeStage sides-unresolved).
     if (!hasMoney) {
-      const mm = clean(userEl.textContent).match(/\$([\d,]+)\s*in trade/i);
+      const txt = clean(userEl.textContent);
+      const mm = txt.match(/\$([\d,]+)\s*in trade/i);
       if (mm) { money = Number(mm[1].replace(/,/g, '')); hasMoney = true; }
+      else if (/no money in trade/i.test(txt)) hasMoney = true;
     }
     // `resolved` = this column has rendered. Torn always draws a money / "no money in
     // trade" line per side, so that line is the render marker. (The old check also
@@ -8461,6 +8508,21 @@ yasukuni sword|65|70|49|54
     } catch (e) { return { error: String((e && e.message) || e) }; }
   }
 
+  // Non-sensitive snapshot of one trade column when its side fails to resolve:
+  // counts and flags only, never names, item names or amounts. Tells a later
+  // export whether the column was empty, mid-render, or shaped differently.
+  function tradeSideHint(userEl) {
+    if (!userEl) return { present: false };
+    const txt = String(userEl.textContent || '');
+    return {
+      present: true,
+      rows: userEl.querySelectorAll ? userEl.querySelectorAll('.cont .name').length : 0,
+      hasCont: !!(userEl.querySelector && userEl.querySelector('.cont')),
+      moneyLine: /\$[\d,]+\s*in trade/i.test(txt),
+      noMoneyLine: /no money in trade/i.test(txt),
+    };
+  }
+
   // Thin guard wrapper: a throw anywhere in the reader (getSelfIdentity,
   // parseTradeSide, addLot, recordSale) is captured as a diagnostic instead of
   // silently aborting the trade with no trace of why.
@@ -8499,7 +8561,7 @@ yasukuni sword|65|70|49|54
     const heading = (cont.textContent || '').match(/Trade between\s+(\S+)\s+&\s+(\S+)/i);
     const knownNames = heading ? [heading[1], heading[2]] : [self.name];
     const sides = [parseTradeSide(left, knownNames), parseTradeSide(right, knownNames)];
-    if (!sides[0].resolved || !sides[1].resolved) { recordTradeAttempt(tradeId, 'sides-unresolved', { leftResolved: sides[0].resolved, rightResolved: sides[1].resolved }); return; } // columns still rendering - retry, don't mark done
+    if (!sides[0].resolved || !sides[1].resolved) { recordTradeAttempt(tradeId, 'sides-unresolved', { leftResolved: sides[0].resolved, rightResolved: sides[1].resolved, leftCol: tradeSideHint(left), rightCol: tradeSideHint(right) }); return; } // columns still rendering - retry, don't mark done
     let mine = null, theirs = null;
     if (norm(sides[0].name) === norm(self.name)) { mine = sides[0]; theirs = sides[1]; }
     else if (norm(sides[1].name) === norm(self.name)) { mine = sides[1]; theirs = sides[0]; }
@@ -9042,6 +9104,11 @@ yasukuni sword|65|70|49|54
         throw e;
       }
       return data;
+    } catch (e) {
+      // The abort above is this request's own timeout, but the browser reports it as
+      // a bare "signal is aborted without reason". Say what actually happened.
+      if (e && e.name === 'AbortError') throw new Error(`Torn API request timed out after ${Math.round(FETCH_TIMEOUT_MS / 1000)}s`);
+      throw e;
     } finally {
       clearTimeout(timeoutHandle);
     }
@@ -9758,6 +9825,18 @@ yasukuni sword|65|70|49|54
   // entirely instead of retrying every 5s forever. Cleared only when a new key is
   // saved (see the Save handler in renderApiKeySection). Ported from BUSTR.
   let logPollFatalError = false;
+  // Consecutive failed polls (transient errors only: network/HTTP/timeout). A short
+  // exponential backoff stops a flaky connection from hammering Torn every 5 s and
+  // filling the debug export with the same error; a success, or Scan now (force),
+  // clears it. Capped at a minute, far inside the 15-min rolling lookback, so a
+  // backed-off poll cannot miss a purchase.
+  let pollFailStreak = 0;
+  let pollBackoffUntil = 0;
+  function pollBackoffMs(streak) {
+    // 5 s, 10 s, 20 s, 40 s, then the 60 s cap: the first failure costs nothing,
+    // and a long outage settles at one request a minute.
+    return Math.min(60000, LOG_POLL_INTERVAL_MS * Math.pow(2, Math.min(Math.max(streak, 1) - 1, 4)));
+  }
 
   // ---- First-run backfill (Traskki, 2026-11-18) --------------------------------
   // A fresh install only looks back 15 min, so everything bought before install
@@ -9956,6 +10035,7 @@ yasukuni sword|65|70|49|54
   async function pollLog(force) {
     const apiKey = getApiKey();
     if (!apiKey || logPollFatalError || document.hidden) return;
+    if (!force && Date.now() < pollBackoffUntil) return;
     // Lease before the in-flight check, so a long catch-up poll keeps renewing it
     // and another tab doesn't start a second catch-up in parallel.
     if (!force && !takePollLease()) return;
@@ -10003,12 +10083,15 @@ yasukuni sword|65|70|49|54
         return;
       }
       lastPollOkSec = pollStartSec;
+      pollFailStreak = 0;
+      pollBackoffUntil = 0;
       lastPollDebug = { at: new Date().toISOString(), since, fetchedCount: entries.length, matchedCount, skipped, error: null };
       setLogStatus(`Last checked ${new Date().toLocaleTimeString()}.`);
     } catch (e) {
       log('pollLog failed', e);
       lastPollDebug = { at: new Date().toISOString(), since: null, fetchedCount: null, matchedCount: 0, skipped: [], error: e.message };
-      Diag.error('pollLog', e);
+      // Key errors are permanent and rare: always worth a debug entry.
+      if (e && (e.tornCode === 2 || e.tornCode === 16)) Diag.error('pollLog', e);
       // Torn code 2 = incorrect key, 16 = access level too low. Both are
       // permanent for this key (a typo, a revoked key, or a key without the
       // `log` selection), not a transient network blip - so stop the auto-poll
@@ -10032,6 +10115,11 @@ yasukuni sword|65|70|49|54
         refreshStatusLine();
         setLogStatus(`API key rejected (${e.message}). Auto-check paused - re-enter your key in Settings.`);
       } else {
+        pollFailStreak++;
+        pollBackoffUntil = Date.now() + pollBackoffMs(pollFailStreak);
+        // One debug entry per failing streak: the same network error every 5 s used
+        // to fill the export's error list with hundreds of identical lines.
+        if (pollFailStreak === 1) Diag.error('pollLog', e);
         setLogStatus(`Error: ${e.message}`);
       }
     } finally {
