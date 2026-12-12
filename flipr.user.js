@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.8
+// @version      2.56.9
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.8';
+  const SCRIPT_VERSION = '2.56.9';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3135,7 +3135,11 @@
   // row is { id, amount, equipped, name, faction_owned, uid }. A category that
   // fails is skipped and named: lots of a type whose category was not read are
   // never judged, so "could not read" can never masquerade as "sold".
-  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Armor', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
+  // 'Armor' is rejected by the API (error 21, confirmed from a live run
+  // 2026-12-12), so the armour slot asks for 'Armour' (Torn mixes the spellings)
+  // and 'Other' (a catch-all). Which category really holds a type is decided by
+  // the rows, not by these names - see planInventoryCleanup.
+  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Armour', 'Other', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
   const INVENTORY_CHECK_GAP_MS = 1000; // one call a second, well under Torn's 100/min
   const INVENTORY_CHECK_MIN_AGE_MS = 60 * 60 * 1000; // a newer lot may be mid-sale or mid-trade
   const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3208,10 +3212,12 @@
   // lot first (the same FIFO the sale matcher uses). Lots of an unread type, or
   // younger than minAgeMs, are never judged.
   function planInventoryCleanup(lotList, rows, readTypes, minAgeMs) {
+    // "Armour" and "Armor" are the same item type; Torn uses both spellings.
+    const canonType = (t) => String(t || '').toLowerCase().replace(/^armour$/, 'armor');
     const typeOf = new Map();
     for (const [id, n] of Object.entries(itemCatalog.names || {})) {
       const m = (itemCatalog.meta || {})[id] || {};
-      typeOf.set(normalize(n), String(m.type || '').toLowerCase());
+      typeOf.set(normalize(n), canonType(m.type));
     }
     const presentUids = new Set();
     const invByName = new Map();
@@ -3222,13 +3228,23 @@
       if (r.uid != null) presentUids.add(Number(r.uid));
       invByName.set(n, (invByName.get(n) || 0) + amt);
     }
+    // Coverage: a category's NAME is only a guess at what it holds. A category
+    // that returned an item proves that item's type was covered even when no
+    // category is named after it (armour may come back from "Defensive"), and
+    // an unproven type is never judged - "not read" must not look like "sold".
+    const covered = new Set();
+    for (const t of readTypes || []) covered.add(canonType(t));
+    for (const r of rows || []) {
+      const t = typeOf.get(normalize(r && r.name));
+      if (t) covered.add(t);
+    }
     const cutoff = Date.now() - (Number(minAgeMs) || 0);
     const groups = new Map();
     for (const l of lotList || []) {
       if (!(Number(l.qty) > 0)) continue;
       const key = normalize(l.itemName);
       const type = typeOf.get(key);
-      if (!type || !readTypes || !readTypes.has(type)) continue;
+      if (!type || !covered.has(type)) continue;
       if (Number(l.ts) > cutoff) continue;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(l);
