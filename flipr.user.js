@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.10
+// @version      2.56.11
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.10';
+  const SCRIPT_VERSION = '2.56.11';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -4179,7 +4179,7 @@
       + '<p>That key can&#39;t see your money, messages or faction. If the boxes aren&#39;t ticked, tick them by hand. The key is only ever sent to Torn&#39;s API, except once when you turn on Cloud sync (see Cloud sync).</p>'],
     cloud: ['Cloud sync', '<p>Optional. Backs up your FLIPR data (holdings, sales, points, settings) to a private copy tied to your Torn ID, so desktop and the Torn PDA stay in sync.</p>'
       + '<p>The backup is kept in the script maintainer&#39;s database. Your API key is never stored there: when you turn sync on, it is sent once to FLIPR&#39;s sign-in server, which checks it with Torn to confirm your Torn ID and then discards it. Scan mode stays per device. Turning this off deletes the backup.</p>'],
-    debug: ['Debug export', '<p>Copies your settings, holdings and log-sync state so the script maintainer can debug a problem. Your API key is never included.</p><p>You can also send it to the maintainer\'s database instead of copying it - diagnostics only by default, holdings and sales only if you tick that box.</p>'],
+    debug: ['Debug export', '<p>Copies your settings, holdings and log-sync state so the script maintainer can debug a problem. Your API key is never included.</p><p>You can also send it to the maintainer\'s database instead of copying it - diagnostics only by default, holdings and sales only if you tick that box.</p><p>Made while your Items page is open, the export also carries a small sample of how each item tile is displayed (names, counts, stats), used only to build page-based checks.</p>'],
   };
   const q = (key) => `<span class="flipr-q" data-help="${key}" title="What is this?">?</span>`;
 
@@ -5621,6 +5621,9 @@
       // persisted trade trace, environment). Same data a maintainer can read from
       // the user's cloud doc - included here so a pasted export carries it too.
       diag: Diag.snapshot(),
+      // Only when this export is made while ON the Items page: a compact sample
+      // of how inventory tiles are displayed (see captureItemsPageSample).
+      itemsPageSample: captureItemsPageSample(),
     };
   }
 
@@ -11218,6 +11221,49 @@ yasukuni sword|65|70|49|54
       mqInjectBadge(imageWrapper, quality, maxRange);
       mqInjectBonuses(nameWrap, bonuses, null, true); // inline: right of the name in the compact list
       mqProcessed.set(tile, sig);
+    }
+  }
+
+  // Diagnostic only: when the debug export is built while ON the Items page, keep
+  // a compact sample of how the tiles are actually displayed - the name element,
+  // the tile's visible text (that is where a stack count would show), any
+  // quantity-ish element with its class, stats, data attributes and image id.
+  // Nothing here is used for logic yet; it exists so a page-based holdings check
+  // can be built from the real markup instead of assumptions. One sample per
+  // item id+name, capped, and no raw HTML.
+  const ITEMS_PAGE_SAMPLE_MAX = 40;
+  function captureItemsPageSample() {
+    try {
+      if (!/\/item\.php/i.test(location.pathname)) return { onPage: false };
+      const tiles = Array.from(document.querySelectorAll('li[data-item]'));
+      const out = { onPage: true, tileCount: tiles.length, qtyEls: [], sampled: [] };
+      const seen = new Set();
+      for (const tile of tiles) {
+        const id = tile.getAttribute('data-item');
+        const nameEl = tile.querySelector('.name-wrap') || tile.querySelector('.title') || tile.querySelector('.name');
+        const name = nameEl ? String(nameEl.textContent || '').trim() : '';
+        const sig = id + '|' + name;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        for (const el of Array.from(tile.querySelectorAll('[class*="qty"], [class*="amount"], [class*="count"]')).slice(0, 4)) {
+          const t = String(el.textContent || '').trim();
+          if (t) out.qtyEls.push({ cls: String(el.className || '').slice(0, 60), text: t.slice(0, 40) });
+        }
+        const img = tile.querySelector('img[src*="/images/items/"]');
+        out.sampled.push({
+          itemId: id,
+          name: name.slice(0, 80),
+          text: String(tile.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+          stats: readCardStats(tile),
+          imgId: img ? (((img.getAttribute('src') || '').match(/\/images\/items\/(\d+)\//) || [])[1] || null) : null,
+          dataAttrs: Array.from(tile.attributes || []).map((a) => a.name).filter((n) => n.indexOf('data-') === 0).slice(0, 8),
+          bonusIcons: tile.querySelectorAll('i[class*="bonus-attachment-"]').length,
+        });
+        if (out.sampled.length >= ITEMS_PAGE_SAMPLE_MAX) break;
+      }
+      return out;
+    } catch (e) {
+      return { error: String((e && e.message) || e) };
     }
   }
 
