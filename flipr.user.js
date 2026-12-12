@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.11
+// @version      2.56.12
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.11';
+  const SCRIPT_VERSION = '2.56.12';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3316,6 +3316,63 @@
     return units;
   }
 
+  // The same idea as the API check, but from the Items page itself: every real
+  // inventory tile is an `li[data-item]` with `data-rowkey` and `data-qty` (the
+  // stack count; 1 per unique weapon/armour), and action rows (Unequip/Trash)
+  // share the selector but carry neither. Names come from the item catalog, so a
+  // tile reads exactly like a lot; the name element is only a fallback. Returns
+  // null when not on the Items page.
+  function collectPageItemsForCheck() {
+    if (!/\/item\.php/i.test(location.pathname)) return null;
+    const out = [];
+    for (const tile of document.querySelectorAll('li[data-item][data-rowkey]')) {
+      const id = tile.getAttribute('data-item');
+      const qty = tile.hasAttribute('data-qty') ? Number(tile.getAttribute('data-qty')) : 1;
+      let name = (itemCatalog.names && itemCatalog.names[id]) || '';
+      if (!name) {
+        const el = tile.querySelector('.name-wrap') || tile.querySelector('.name') || tile.querySelector('.title');
+        name = el ? String(el.textContent || '').trim() : '';
+      }
+      if (!name || !(qty > 0)) continue;
+      out.push({ name, qty });
+    }
+    return out;
+  }
+
+  // Pure. Compares Holdings with what the Items page currently shows, name by
+  // name. Only names ON the page are judged: the page can be mid-render or omit
+  // listed/traded/display-case items, so absence proves nothing. For a judged
+  // name, the surplus over the page count is flagged FIFO, exactly like the API
+  // check. Lots younger than minAgeMs are left out (they may be mid-sale).
+  function planPageInventoryCleanup(lotList, pageItems, minAgeMs) {
+    const pageByName = new Map();
+    for (const it of pageItems || []) {
+      const n = normalize(it && it.name);
+      if (!n) continue;
+      pageByName.set(n, (pageByName.get(n) || 0) + Math.max(1, Number(it.qty) || 1));
+    }
+    const cutoff = Date.now() - (Number(minAgeMs) || 0);
+    const byName = new Map();
+    for (const l of lotList || []) {
+      if (!(Number(l.qty) > 0) || Number(l.ts) > cutoff) continue;
+      const n = normalize(l.itemName);
+      if (!pageByName.has(n)) continue;
+      if (!byName.has(n)) byName.set(n, []);
+      byName.get(n).push(l);
+    }
+    const out = [];
+    for (const [n, held] of byName) {
+      let surplus = held.reduce((s, x) => s + Number(x.qty), 0) - pageByName.get(n);
+      for (const x of held.slice().sort((a, b) => a.ts - b.ts)) {
+        if (surplus <= 0) break;
+        const take = Math.min(Number(x.qty), surplus);
+        out.push({ lotId: x.id, itemName: x.itemName, qty: take, uids: [], cost: take * Math.max(0, Number(x.unitCost) || 0) });
+        surplus -= take;
+      }
+    }
+    return out;
+  }
+
   ////////////////////////////////////////////////////////////////////////////
   ////  BREAK-EVEN GUARD
   ////////////////////////////////////////////////////////////////////////////
@@ -4373,6 +4430,7 @@
           </div>
           <div class="flipr-hint">Buys cheaper than this are not recorded. 0 = record everything.</div>
           <button type="button" id="flipr-inventory-check" class="flipr-btn">Check holdings against inventory</button>
+          <button type="button" id="flipr-page-check" class="flipr-btn">Check holdings against this page</button>
           <div id="flipr-inventory-status" class="flipr-hint"></div>
           <div id="flipr-inventory-list" class="flipr-hint"></div>
         </div>
@@ -5044,14 +5102,19 @@
     inventoryListEl.textContent = '';
     const r = inventoryCheckResult;
     if (!r) { inventoryStatusEl.textContent = ''; return; }
-    const missed = r.failedCats.length ? ` Could not read: ${r.failedCats.map((x) => `${x.cat} (${x.msg})`).join(', ')}.` : '';
+    const isPage = r.mode === 'page';
+    const missed = !isPage && r.failedCats.length ? ` Could not read: ${r.failedCats.map((x) => `${x.cat} (${x.msg})`).join(', ')}.` : '';
     if (!r.plan.length) {
-      inventoryStatusEl.textContent = `Holdings match your inventory (${r.readCats.length} categories read).${missed}`;
+      inventoryStatusEl.textContent = isPage
+        ? `Holdings match the Items page for the ${r.names} item type${r.names === 1 ? '' : 's'} it shows.`
+        : `Holdings match your inventory (${r.readCats.length} categories read).${missed}`;
       return;
     }
     const units = r.plan.reduce((s, p) => s + p.qty, 0);
     const cost = r.plan.reduce((s, p) => s + p.cost, 0);
-    inventoryStatusEl.textContent = `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found in inventory (${r.readCats.length} categories read).${missed}`;
+    inventoryStatusEl.textContent = isPage
+      ? `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found on the Items page (${r.names} item type${r.names === 1 ? '' : 's'} seen).`
+      : `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found in inventory (${r.readCats.length} categories read).${missed}`;
     const rows = r.plan.slice().sort((a, b) => b.cost - a.cost);
     for (const p of rows.slice(0, 12)) {
       const d = document.createElement('div');
@@ -5096,6 +5159,24 @@
     } finally {
       inventoryBtn.disabled = false;
     }
+  });
+
+  // The Items-page variant: no API call at all, it reads the tiles the page is
+  // already showing (see collectPageItemsForCheck). Only names on the page are
+  // compared, so it can never flag an item just because it is not rendered.
+  const pageCheckBtn = $('#flipr-page-check');
+  if (pageCheckBtn) pageCheckBtn.addEventListener('click', () => {
+    const pageItems = collectPageItemsForCheck();
+    if (!pageItems) { inventoryStatusEl.textContent = 'Open your Items page first, then press this.'; return; }
+    if (!pageItems.length) { inventoryStatusEl.textContent = 'No item tiles found yet - let the page finish loading and try again.'; return; }
+    inventoryCheckResult = {
+      mode: 'page',
+      names: new Set(pageItems.map((i) => normalize(i.name))).size,
+      plan: planPageInventoryCleanup(lots, pageItems, INVENTORY_CHECK_MIN_AGE_MS),
+      readCats: [],
+      failedCats: [],
+    };
+    renderInventoryCheck();
   });
 
   $('#flipr-manual-scan').checked = settings.manualScan;
