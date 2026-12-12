@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.12
+// @version      2.56.13
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.12';
+  const SCRIPT_VERSION = '2.56.13';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -5658,6 +5658,12 @@
       // Each `museum` record carries the set name, qty consumed, points, and snapshot
       // lots for undo; `auto:true` marks the ones the museum poll created.
       disposals: { count: disposals.length, records: disposals },
+      // Unmatched mug credits waiting for their purchase to become attributable
+      // (seller backfill). Capped at PENDING_MUG_MAX and each is dropped after a
+      // day. A mug that never matches is usually one whose purchase lot was fully
+      // sold (a lot is deleted once its qty reaches 0) or that came from a player
+      // you never bought from.
+      pendingMugs: loadPendingMugs(),
       holdings: getHoldings(),
       // Each lot's `source` is either 'dom-text' (instant on-page confirmation
       // read) or 'api-log:<entryId>' (API poll fallback).
@@ -9858,7 +9864,6 @@ yasukuni sword|65|70|49|54
       return age >= 0 && age <= MUG_MATCH_WINDOW_MS;
     });
     if (!candidates.length) return null;
-
     candidates.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     const lot = candidates[0];
     lot.mugCredit = (lot.mugCredit || 0) + mug.amount;
@@ -9867,6 +9872,17 @@ yasukuni sword|65|70|49|54
     saveLots(lots);
     log('mug credited', mug.amount, 'to', lot.itemName, 'from', lot.seller);
     return lot;
+  }
+
+  // Why an unmatched mug could not be credited, for the pending row / debug
+  // export. Snapshot at park time: a seller attributed later makes it stale, but
+  // it still says whether the purchase was even known then.
+  function mugMissReason(mug, ts) {
+    const who = String(mug.who || '').toLowerCase();
+    const fromSeller = lots.filter((l) => l.seller != null && String(l.seller).toLowerCase() === who);
+    if (!fromSeller.length) return 'no-lot-from-seller';
+    const inWindow = fromSeller.some((l) => { const age = ts - (l.ts || 0); return age >= 0 && age <= MUG_MATCH_WINDOW_MS; });
+    return inWindow ? 'match-refused' : 'outside-window';
   }
 
   // 'points market' is a guess at the category string, unverified against a
@@ -10105,13 +10121,19 @@ yasukuni sword|65|70|49|54
             // and the match needs the mug to be no older than the purchase.
             const mugTs = Date.now();
             const applied = applyMugCredit(mug, entryId, mugTs);
-            Diag.bump(applied ? 'mugCredited' : 'mugParked');
-            if (!applied) {
+            if (applied) Diag.bump('mugCredited');
+            else {
               // Park it: the purchase may not have its seller yet (on-page buys store none).
+              // Bumped once per MUG, not once per poll: the log re-reads the same entry for
+              // 15 minutes, so counting every attempt made 624 mean "624 mugs" when it only
+              // meant "624 sightings" (a real export had 624 parks and 0 credits).
               const pending = loadPendingMugs();
               if (!pending.some((p) => p.entryId === entryId)) {
-                pending.push({ entryId, amount: mug.amount, who: mug.who, ts: mugTs });
+                pending.push({ entryId, amount: mug.amount, who: mug.who, ts: mugTs, why: mugMissReason(mug, mugTs) });
                 savePendingMugs(pending);
+                Diag.bump('mugParked');
+              } else {
+                Diag.bump('mugParkSeen');
               }
             }
           }
