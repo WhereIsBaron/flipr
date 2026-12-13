@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.13
+// @version      2.56.14
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.13';
+  const SCRIPT_VERSION = '2.56.14';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -953,7 +953,7 @@
     return Array.isArray(parsed) ? parsed : [];
   }
   function saveDisposals() {
-    writeJSON(DISPOSALS_KEY, disposals);
+    return writeJSON(DISPOSALS_KEY, disposals);
   }
   // Opt-in IndexedDB storage (Torn PDA, experimental): fill the in-memory Map before
   // ANY FLIPR state is read, so every Store.get below sees the same data. With the
@@ -1310,6 +1310,19 @@
     }
     processedLogIdsDirty = true;
     return true;
+  }
+
+  // Hands a claimed id back. Called when a recognised entry could NOT be turned into a
+  // record (an unknown `data` shape): a claimed-but-never-imported id is invisible to
+  // every later poll AND to "Import missed logs", so a parser fix could never recover
+  // the buy. Re-reading the entry costs nothing - the poll re-fetches that window anyway.
+  function unmarkLogIdProcessed(id) {
+    const key = String(id);
+    const at = processedLogIds.indexOf(key);
+    if (at < 0) return;
+    processedLogIds.splice(at, 1);
+    processedLogIdSet.delete(key);
+    saveProcessedLogIds(processedLogIds);
   }
 
   // Each open Torn tab runs its own independent copy of this script, with
@@ -1926,7 +1939,7 @@
   // match the EXACT copy it came from (see consumeLotsForSale). Kept as a `uids`
   // ARRAY because a lot can hold several merged copies; only non-null uids are
   // tracked, so stackables (uid null) just carry an empty list and behave as before.
-  function addLot(itemName, qty, unitCost, source, stats, uid, seller) {
+  function addLot(itemName, qty, unitCost, source, stats, uid, seller, atMs) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     unitCost = Number(unitCost);
@@ -1963,7 +1976,10 @@
       itemName,
       qty,
       unitCost,
-      ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : Date.now(),
+      // The purchase's own time (the log entry's timestamp, or the on-page sighting),
+      // NOT the moment this runs: a poll can see an entry up to 15 minutes late, and a
+      // lot stamped "now" then sorts after a sale or a mug that really came later.
+      ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : (Number(atMs) || Date.now()),
       source: source || 'unknown', // 'dom-text' (instant page-text read) or 'api-log:<entryId>' (API poll)
       stats, // { dmg, acc } best-effort DOM read, or null if not captured/not applicable
       statsKey,
@@ -3135,11 +3151,11 @@
   // row is { id, amount, equipped, name, faction_owned, uid }. A category that
   // fails is skipped and named: lots of a type whose category was not read are
   // never judged, so "could not read" can never masquerade as "sold".
-  // 'Armor' and 'Armour' are both rejected by the API (error 21, confirmed from
-  // live runs 2026-12-12), so no armour category is requested by name: armour is
-  // covered when an armour item comes back from one of these categories, which
-  // planInventoryCleanup decides from the rows themselves.
-  const INVENTORY_CHECK_CATS = ['Melee', 'Primary', 'Secondary', 'Defensive', 'Other', 'Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
+  // Consumables only - the same 8 categories the private build watches. Weapons
+  // and armour are not read here: the Items-page check covers whatever item.php
+  // shows. No armour category is requested by name either way ('Armor' and
+  // 'Armour' both return error 21, confirmed from live runs 2026-12-12).
+  const INVENTORY_CHECK_CATS = ['Drug', 'Medical', 'Booster', 'Candy', 'Alcohol', 'Energy Drink', 'Supply Pack', 'Temporary'];
   const INVENTORY_CHECK_GAP_MS = 1000; // one call a second, well under Torn's 100/min
   const INVENTORY_CHECK_MIN_AGE_MS = 60 * 60 * 1000; // a newer lot may be mid-sale or mid-trade
   const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -5149,6 +5165,11 @@
     inventoryStatusEl.textContent = 'Reading inventory...';
     try {
       const { rows, readCats, failedCats } = await fetchInventoryForCheck((msg) => { inventoryStatusEl.textContent = msg; });
+      // This reading is also the anchor for the logged item-use deduction (a used
+      // drug must leave Holdings, but only stock this reading proved is not in
+      // inventory may be spent for free). Saved even on a partial read - a missing
+      // category then counts as "all tracked", the safe direction.
+      if (readCats.length) saveInventorySnapshot(buildInventorySnapshot(rows));
       const readTypes = new Set(readCats.map((c) => c.toLowerCase()));
       inventoryCheckResult = { plan: planInventoryCleanup(lots, rows, readTypes, INVENTORY_CHECK_MIN_AGE_MS), readCats, failedCats };
       renderInventoryCheck();
@@ -6325,6 +6346,8 @@
     // at lots that no longer exist after this - clear it with everything else.
     disposals = [];
     Store.del(DISPOSALS_KEY);
+    // The item-use reading anchors only Holdings that no longer exist after this.
+    Store.del(INVENTORY_SNAPSHOT_KEY);
     // The processed-log-id ledger is deliberately KEPT, not cleared. The poll always
     // re-reads the last LOG_POLL_LOOKBACK_SECONDS of the log (since = min(watermark+1,
     // now-900)), so that ledger is the only thing that stops those entries being
@@ -7842,7 +7865,7 @@
     // confirmation - so if none came through with this purchase, use what was
     // captured when the card's Buy was clicked (see captureWeaponStatsFromClick).
     stats = attachPendingWeaponStats(itemName, stats);
-    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid, seller);
+    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid, seller, boughtAt);
     if (lotEntry) {
       log('auto-logged purchase via', source, lotEntry);
       renderAll();
@@ -9606,13 +9629,24 @@ yasukuni sword|65|70|49|54
   // double-counts and its sale finds no cost.
   const CATALOG_FORCE_GAP_MS = 60 * 60 * 1000; // at most one forced refetch an hour
   let catalogForcedAt = 0;
-  function logHasUnknownItem(entries) {
+  // Ids a forced refetch could not resolve. They never will (an event/deleted item id, or
+  // a `data.item` that isn't an id at all), and without this every hour of runtime paid
+  // for another whole-catalog download: a real export counted 114 forced refetches with
+  // the same id still missing. In-memory only - one wasted refetch per page load at most.
+  const catalogUnresolvableIds = new Set();
+  function unknownCatalogIds(entries) {
+    const out = [];
     for (const e of entries) {
       const d = (e && e.data) || {};
       const ids = (Array.isArray(d.items) ? d.items.map((it) => it && it.id) : []).concat(d.item);
-      if (ids.some((id) => id != null && !itemCatalog.names[id])) return true;
+      for (const id of ids) {
+        if (id == null || itemCatalog.names[id]) continue;
+        const k = String(id);
+        if (catalogUnresolvableIds.has(k) || out.includes(k)) continue;
+        out.push(k);
+      }
     }
-    return false;
+    return out;
   }
 
   function resolveItemName(id) {
@@ -9885,6 +9919,143 @@ yasukuni sword|65|70|49|54
     return inWindow ? 'match-refused' : 'outside-window';
   }
 
+  ////////////////////////////////////////////////////////////////////////////
+  ////  LOGGED ITEM USE (a used drug/booster leaves Holdings with no proceeds)
+  ////////////////////////////////////////////////////////////////////////////
+  // Ported from the private build's inventory watch - the deduction half only.
+  // A use is NEVER inferred from an inventory difference: a sale, a trade or a
+  // market listing also takes stock away. Only a log entry saying the item was
+  // used deducts, and it puts the cost into the "Traded for Points / Used"
+  // ledger, never into profit.
+  //
+  // Which units it takes is decided by the last completed inventory reading
+  // (Settings > Purchase detection > Check inventory): units that reading showed
+  // OUTSIDE Holdings are spent first, and only the shortfall comes off Holdings
+  // oldest-lot-first as a kind:'used' disposal (undoable). No reading at all ->
+  // nothing deducted: guessing "all of it is tracked" would take cost basis for
+  // units FLIPR never tracked.
+  const INVENTORY_SNAPSHOT_KEY = 'flipr_inventory_v1';
+
+  // { at, untracked: { lowercasedName: qty } }, computed at read time from the
+  // inventory totals minus what Holdings held THEN. Anchoring on held-at-read
+  // (not on live Holdings) is what stops a later use from inventing untracked
+  // stock: deducting a use lowers Holdings, and comparing the old reading with
+  // the new Holdings would call that difference untracked.
+  function loadInventorySnapshot() {
+    const s = readJSON(INVENTORY_SNAPSHOT_KEY, null);
+    if (!s || typeof s !== 'object' || !s.at || !s.untracked || typeof s.untracked !== 'object') return null;
+    return s;
+  }
+  function saveInventorySnapshot(snap) {
+    return writeJSON(INVENTORY_SNAPSHOT_KEY, snap);
+  }
+  // Builds the snapshot from one completed inventory read. A category that failed
+  // is simply absent, which makes its units look tracked (untracked 0): the
+  // conservative direction - a use then takes cost basis off Holdings instead of
+  // spending stock for free.
+  function buildInventorySnapshot(rows) {
+    const held = {};
+    for (const l of lots) { const k = normalize(l.itemName); held[k] = (held[k] || 0) + (Number(l.qty) || 0); }
+    const inv = {};
+    for (const r of rows || []) { const k = normalize(r.name); inv[k] = (inv[k] || 0) + (Number(r.amount) || 0); }
+    const untracked = {};
+    for (const k of Object.keys(inv)) untracked[k] = Math.max(0, inv[k] - (held[k] || 0));
+    return { at: Date.now(), untracked };
+  }
+
+  // A log entry that consumed items, from the live v2 shapes the private build
+  // reads:  "Item use <name>" data.item = item id, one entry per use
+  //         "Crime use items ..." data.items_used = { itemId: qty }
+  // Pure shape test, so the id can be claimed before anything is recorded.
+  function isLogUseEntry(entry) {
+    const d = (entry && entry.details) || {};
+    const title = String(d.title || '');
+    if (/^item use /i.test(title)) return true;
+    return /^crime use items/i.test(title) && !!(entry.data && entry.data.items_used && typeof entry.data.items_used === 'object');
+  }
+  function parseLogUse(entry) {
+    const d = (entry && entry.details) || {};
+    const data = (entry && entry.data) || {};
+    const title = String(d.title || '');
+    const out = [];
+    if (/^item use /i.test(title)) {
+      const name = itemCatalog.names[Number(data.item)] || title.replace(/^item use /i, '').trim();
+      if (name) out.push({ name, qty: 1 });
+    } else if (data.items_used && typeof data.items_used === 'object') {
+      for (const [id, qty] of Object.entries(data.items_used)) {
+        const name = itemCatalog.names[Number(id)];
+        const n = Number(qty) || 0;
+        if (name && n > 0) out.push({ name, qty: n });
+      }
+    }
+    return out;
+  }
+
+  // One detected use of `qty`: spend stock the reading showed outside Holdings
+  // first (that spent counter is saved, so a reload cannot spend it again), and
+  // only the shortfall off Holdings.
+  function applyLogUse(itemName, qty, tsMs) {
+    qty = Number(qty);
+    if (!(qty > 0)) return null;
+    const snap = loadInventorySnapshot();
+    if (!snap) return null;
+    const key = normalize(itemName);
+    const untracked = Number(snap.untracked[key]) || 0;
+    let left = qty;
+    if (untracked > 0) {
+      const take = Math.min(left, untracked);
+      snap.untracked[key] = untracked - take;
+      saveInventorySnapshot(snap);
+      left -= take;
+    }
+    if (left <= 0) return null;
+    return takeHoldingAsUsed(itemName, left, tsMs);
+  }
+
+  function takeHoldingAsUsed(itemName, qty, tsMs) {
+    const lotsBefore = JSON.parse(JSON.stringify(lots)); // restore point: the take mutates lots in place
+    const open = lots.filter((l) => l.qty > 0 && String(l.itemName).toLowerCase() === String(itemName).toLowerCase()).sort((a, b) => a.ts - b.ts);
+    let left = qty;
+    const snap = [];
+    for (const l of open) {
+      if (left <= 0) break;
+      const take = Math.min(left, Number(l.qty) || 0);
+      if (take <= 0) continue;
+      l.qty -= take; left -= take;
+      const s = JSON.parse(JSON.stringify(l));
+      s.id = `${l.id}:used:${Date.now()}:${snap.length}`;
+      s.qty = take;
+      snap.push(s);
+    }
+    if (!snap.length) return null;
+    lots = lots.filter((l) => l.qty > 0);
+    const cost = snap.reduce((n, l) => n + Math.max(0, l.qty * l.unitCost - (l.mugCredit || 0)), 0);
+    const rec = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      ts: Number(tsMs) || Date.now(), itemName, statsKey: snap[0].statsKey ?? null,
+      qty: snap.reduce((n, l) => n + l.qty, 0), cost,
+      kind: 'used', pointsValue: 0, lots: snap,
+    };
+    disposals.push(rec);
+    // Holdings first, the record second, and back out of both if either write fails:
+    // a saved row without the Holdings change would make Undo ADD the items, and a
+    // Holdings change without the row would lose the deduction with nothing to undo.
+    if (!saveLots(lots)) {
+      lots = lotsBefore;
+      disposals.pop();
+      noteBatchSave(false);
+      return null;
+    }
+    if (!saveDisposals()) {
+      disposals.pop();
+      lots = lotsBefore;
+      saveLots(lots); // best effort: if this also fails, in-memory and storage differ
+      noteBatchSave(false);
+      return null;
+    }
+    return rec;
+  }
+
   // 'points market' is a guess at the category string, unverified against a
   // real log entry - if it's wrong this category just never matches (falls
   // through to the normal "skipped" diagnostic list below), no harm done.
@@ -10084,14 +10255,7 @@ yasukuni sword|65|70|49|54
           // back and a later parser fix can still import it. The entry is re-seen
           // on every poll, and nothing was recorded (recordSale rejects before it
           // touches anything), so no duplicate is possible.
-          if (hasEntryId && typeId === SALE_TYPE_SHOP_ABROAD) {
-            const at = processedLogIds.indexOf(String(entryId));
-            if (at >= 0) {
-              processedLogIds.splice(at, 1);
-              processedLogIdSet.delete(String(entryId));
-              saveProcessedLogIds(processedLogIds);
-            }
-          }
+          if (hasEntryId && typeId === SALE_TYPE_SHOP_ABROAD) unmarkLogIdProcessed(entryId);
         }
         continue;
       }
@@ -10106,6 +10270,23 @@ yasukuni sword|65|70|49|54
         if (hasEntryId) markLogIdProcessed(entryId);
         const museumRec = Diag.guard('processMuseumExchange', () => processMuseumExchange(entry));
         if (museumRec) matchedCount++;
+        continue;
+      }
+
+      // A logged item use (a drug/booster consumed): neither a sale nor a purchase.
+      // Claim the id first (same rule as sales/buys) so no re-poll or other open tab
+      // can deduct the same use twice, then take it off Holdings (see applyLogUse).
+      // Skipped while replaying old entries: the inventory reading is from today, so
+      // an old use would be judged against stock it never touched.
+      if (isLogUseEntry(entry)) {
+        Diag.bump('logUseSeen');
+        if (hasEntryId) markLogIdProcessed(entryId);
+        if (importCutoffMs) { Diag.bump('logUseSkippedImport'); continue; }
+        const uses = parseLogUse(entry);
+        for (const u of uses) {
+          const rec = Diag.guard('applyLogUse', () => applyLogUse(u.name, u.qty, (Number(entry.timestamp) || 0) * 1000));
+          if (rec) { matchedCount++; Diag.bump('logUseApplied'); }
+        }
         continue;
       }
 
@@ -10163,8 +10344,13 @@ yasukuni sword|65|70|49|54
         if (qty && Number.isFinite(unitCost)) {
           matchedCount++;
           logPurchaseIfNew('Points', qty, unitCost, `api-log:${entry.id}`, undefined, undefined, undefined, entry.timestamp * 1000);
-        } else if (skipped.length < 20) {
-          skipped.push({ title: details.title, category: details.category, rawData: entry.data });
+        } else {
+          // Unparsed purchase shape: hand the id back so a later poll (or a fixed parser
+          // behind "Import missed logs") can still record this buy - see
+          // unmarkLogIdProcessed.
+          Diag.bump('purchaseUnparsed');
+          if (hasEntryId) unmarkLogIdProcessed(entryId);
+          if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, rawData: entry.data });
         }
         continue;
       }
@@ -10187,8 +10373,10 @@ yasukuni sword|65|70|49|54
         if (data.item != null && qty && Number.isFinite(unitCost)) {
           matchedCount++;
           logPurchaseIfNew(resolveItemName(data.item), qty, unitCost, `api-log:${entry.id}`, undefined, undefined, undefined, entry.timestamp * 1000);
-        } else if (skipped.length < 20) {
-          skipped.push({ title: details.title, category: details.category, rawData: entry.data });
+        } else {
+          Diag.bump('purchaseUnparsed');
+          if (hasEntryId) unmarkLogIdProcessed(entryId);
+          if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, rawData: entry.data });
         }
         continue;
       }
@@ -10199,6 +10387,10 @@ yasukuni sword|65|70|49|54
         // array - a shape mismatch we haven't seen yet. Captures the raw
         // payload so the next miss like this is diagnosable straight from a
         // debug export instead of needing a fresh live API pull every time.
+        // The id goes back: a shape we cannot read today must not be claimed
+        // forever (see unmarkLogIdProcessed).
+        Diag.bump('purchaseUnparsed');
+        if (hasEntryId) unmarkLogIdProcessed(entryId);
         if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, rawData: entry.data });
         log('log entry skipped (purchase category but no items[] array)', details.title, details.category);
         continue;
@@ -10213,6 +10405,7 @@ yasukuni sword|65|70|49|54
       const dataCostEach = Number(entry.data.cost_each);
       const dataCostTotal = Number(entry.data.cost_total);
       const totalQty = items.reduce((n, it) => n + (Number(it.qty) || 0), 0);
+      const matchedBeforeItems = matchedCount;
 
       for (const item of items) {
         const qty = Number(item.qty) || 0;
@@ -10240,6 +10433,12 @@ yasukuni sword|65|70|49|54
         // item.uid (per-copy instance id, null for stackables) rides along so a
         // later sale can match this exact copy - see consumeLotsForSale.
         logPurchaseIfNew(resolveItemName(item.id), qty, unitCost, `api-log:${entry.id}`, undefined, item.uid, entry.data && entry.data.seller, entry.timestamp * 1000);
+      }
+      // A real items[] array where not one item yielded a qty + cost: same unknown
+      // shape as the branch above, so the id goes back instead of being burned.
+      if (matchedCount === matchedBeforeItems) {
+        Diag.bump('purchaseUnparsed');
+        if (hasEntryId) unmarkLogIdProcessed(entryId);
       }
     }
     } finally {
@@ -10526,10 +10725,14 @@ yasukuni sword|65|70|49|54
       const pollStartSec = Math.floor(Date.now() / 1000);
       const { entries, capped } = await fetchLogRange(apiKey, since, 0, null, lastPollOkSec ? lastPollOkSec - 300 : 0);
       if (capped) Diag.bump('pollCapped');
-      if (Date.now() - catalogForcedAt > CATALOG_FORCE_GAP_MS && logHasUnknownItem(entries)) {
+      const unknownCatalog = unknownCatalogIds(entries);
+      if (unknownCatalog.length && Date.now() - catalogForcedAt > CATALOG_FORCE_GAP_MS) {
         catalogForcedAt = Date.now();
         Diag.bump('catalogForced');
         await ensureItemCatalog(apiKey, true);
+        // Still missing after a fresh full catalog: it will never resolve, so remember it
+        // instead of paying for another whole-catalog download an hour from now.
+        for (const id of unknownCatalog) if (!itemCatalog.names[id]) catalogUnresolvableIds.add(id);
       }
       // Refresh the durable dedup ledger from storage first, so a purchase that
       // another open tab (every tab runs its own poll on the same key) already
