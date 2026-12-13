@@ -34,3 +34,6 @@ backups/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Player debug exports: never public
+Exports/
