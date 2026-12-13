@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.14
+// @version      2.56.15
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.14';
+  const SCRIPT_VERSION = '2.56.15';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -104,16 +104,13 @@
   // that moment, and its proceeds/profit are frozen into running totals - the same
   // "log it on the action once, ignore what happens after" rule the buy path uses.
   const SALES_KEY = 'flipr_sales_v1';
-  // Mugs seen before the purchase they belong to had a seller (see PENDING MUGS).
-  const PENDING_MUGS_KEY = 'flipr_pending_mugs_v1';
-  const PENDING_MUG_MAX = 50;
   // BREAK-EVEN GUARD. Per-item record of what you have ACTUALLY been able to sell
   // something for, so a purchase can be judged against your own realized exit
   // rather than against the asking prices around it.
   //
   // Why this exists: a real ledger showed 21 Erotic DVDs bought at $4,590,999 and
   // sold at ~$4,296,000 - a locked-in loss of $292,999/unit, decided at the moment
-  // of purchase, that no mug or market move could undo. That single buy price was
+  // of purchase, that no market move could undo. That single buy price was
   // ~84% of every loss recorded. Nothing in the panel compared the ask against the
   // user's own exit price, so nothing could have flagged it.
   //
@@ -189,7 +186,6 @@
     PROCESSED_LOG_IDS_KEY, PROCESSED_TRADES_KEY, PENDING_TICKETS_KEY, SETTINGS_KEY, BACKFILL_KEY,
     DISPOSALS_KEY, // Traded for Points / Used - its lots leave Holdings, so it must travel with them
     SELL_BENCH_KEY, // break-even guard's realized sell prices - derived from sales, so it travels with them
-    PENDING_MUGS_KEY, // parked mug credits waiting for their purchase's seller - they belong to the lots
     // Diagnostics ride along so a maintainer can read WHY a device records nothing
     // straight from that device's own cloud doc. Pure diagnostics (see DIAG_KEY).
     DIAG_KEY,
@@ -296,11 +292,15 @@
       const s = String(value);
       if (idbWrites(key)) { idbMap.set(key, s); idbPut(key, s); return; }
       localStorage.setItem(LS_PREFIX + key, s);
+      // After a failed IndexedDB write, saves fall back here but the Map is still
+      // what Store.get reads - mirror the write or every later read is stale.
+      if (idbActive && idbMap) idbMap.set(key, s);
     },
     del(key) {
       if (USE_GM_STORAGE) return GM_deleteValue(key);
       if (idbWrites(key)) { idbMap.delete(key); idbDelete(key); return; }
       localStorage.removeItem(LS_PREFIX + key);
+      if (idbActive && idbMap) idbMap.delete(key); // same: a delete must stay deleted
     },
     // Every FLIPR key this page knows about (used by freeSpace and the debug export).
     keys() {
@@ -360,8 +360,9 @@
       } catch (e) { /* enumeration is best effort */ }
       // The trade-backup constant is declared further down the file: guard it so a
       // quota failure during boot (before that line runs) still frees what it can.
-      try { victims.push(TRADE_CLEANUP_BACKUP_KEY); } catch (e) { /* not initialised yet */ }
       victims.push(DIAG_KEY, ITEM_CATALOG_KEY);
+      // The cleanup backup is the only copy of what a cleanup removed: after the caches.
+      try { victims.push(TRADE_CLEANUP_BACKUP_KEY); } catch (e) { /* not initialised yet */ }
       victims.push(...corrupt);
       for (const name of victims) {
         try { if (Store.get(name, null) == null) continue; } catch (e) { continue; }
@@ -939,12 +940,24 @@
     return out;
   }
 
+  // A settings save is not always a DATA change. Device-local fields (open tab,
+  // panel position/size, folded sections, launcher...) are never adopted from the
+  // cloud, so touching it for them stamped this device newest and made the next
+  // cloudPull push stale lots/sales over a newer snapshot instead of adopting it.
+  // Synced fields still reach the cloud, through cloudTouch -> the reconcile below.
   function saveSettings(settings) {
+    let changed;
     try {
-      writeJSON(SETTINGS_KEY, settings);
-    } catch (e) {
-      log('saveSettings failed', e);
-    }
+      const stored = readJSON(SETTINGS_KEY, {}) || {};
+      const keys = new Set([...Object.keys(stored), ...Object.keys(settings)]);
+      changed = [...keys].filter((k) => JSON.stringify(stored[k]) !== JSON.stringify(settings[k]));
+    } catch (e) { changed = null; } // unreadable copy: treat it as a real change
+    const synced = changed === null
+      ? Object.keys(settings)
+      : changed.filter((k) => !CLOUD_DEVICE_LOCAL_SETTINGS.includes(k));
+    if (!writeJSON(SETTINGS_KEY, settings, false)) log('saveSettings failed');
+    if (!synced.length) return;
+    cloudTouch(synced); // no-op until the cloud layer is ready (see cloudTouchImpl)
   }
 
   // Disposals ledger load/save (mirror loadLots/saveLots). See DISPOSALS_KEY.
@@ -953,7 +966,7 @@
     return Array.isArray(parsed) ? parsed : [];
   }
   function saveDisposals() {
-    return writeJSON(DISPOSALS_KEY, disposals);
+    return noteBatchSave(writeJSON(DISPOSALS_KEY, disposals));
   }
   // Opt-in IndexedDB storage (Torn PDA, experimental): fill the in-memory Map before
   // ANY FLIPR state is read, so every Store.get below sees the same data. With the
@@ -1046,7 +1059,7 @@
   }
 
   function savePointsStats(pointsLots) {
-    writeJSON(POINTS_STATS_KEY, pointsLots);
+    return noteBatchSave(writeJSON(POINTS_STATS_KEY, pointsLots));
   }
 
   // Realized-sales store: ONE object holding lifetime running totals (never
@@ -1151,16 +1164,13 @@
   // Before the oldest `recent` rows are trimmed: carry what they add at render time into
   // permanent storage so the displayed numbers do not change when they age out. The
   // manual basis goes into day + item (foldManualBasisInto); the part that only reached
-  // the headline is kept in salesData.manualAdj; sale-level mug credits are summed into
-  // salesData.mugDropped (they only ever fed the "Mug credits (sold)" line). The frozen
-  // totals are deliberately left untouched.
+  // the headline is kept in salesData.manualAdj. The frozen totals are deliberately left
+  // untouched.
   function foldDroppedSales(dropped) {
     if (!dropped || !dropped.length) return;
     const daily = salesData.daily || (salesData.daily = {});
     const items = itemLedger();
-    let mug = 0;
     for (const r of dropped) {
-      mug += Number(r.mugCredit) || 0;
       if (r.matchedQty > 0) continue;
       const c = Number(r.manualCost);
       if (!Number.isFinite(c)) continue;
@@ -1171,7 +1181,6 @@
       adj.proceeds += p;
       adj.qty += Number(r.qty) || 0;
     }
-    if (mug) salesData.mugDropped = (Number(salesData.mugDropped) || 0) + mug;
   }
   function emptySalesTotals() {
     return {
@@ -1215,10 +1224,9 @@
         ? parsed.items
         : seedItemLedger(recent);
       const out = { totals, recent, daily, items };
-      // Rows trimmed from `recent` park their hand-typed cost basis and sold-mug credit
-      // here (foldDroppedSales); dropping them on load lost them at every page reload.
+      // Rows trimmed from `recent` park their hand-typed cost basis here
+      // (foldDroppedSales); dropping it on load lost it at every page reload.
       if (parsed && parsed.manualAdj && typeof parsed.manualAdj === 'object' && !Array.isArray(parsed.manualAdj)) out.manualAdj = parsed.manualAdj;
-      if (Number(parsed && parsed.mugDropped)) out.mugDropped = Number(parsed.mugDropped);
       return out;
     } catch (e) {
       return { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
@@ -1356,6 +1364,7 @@
     GM_addValueChangeListener(SALES_KEY, (name, oldValue, newValue, remote) => {
       if (!remote) return;
       salesData = loadSales();
+      sellBench = loadSellBench();
       renderAll();
     });
     // A disposal made in another tab: adopt the new ledger and re-render.
@@ -1387,7 +1396,7 @@
       let holdingsModeChanged = false;
       let launcherModeChanged = false;
       let marketQualityChanged = false;
-      for (const k of ['feeMode', 'holdingsMode', 'scanPageText', 'marketTaxHelper', 'marketQuality', 'trackTrades', 'launcherMode']) {
+      for (const k of ['feeMode', 'holdingsMode', 'scanPageText', 'marketTaxHelper', 'marketQuality', 'trackTrades', 'launcherMode', 'minBuyPrice', 'manualScan', 'pointsSellPrice', 'showToasts']) {
         if (settings[k] !== incoming[k]) {
           if (k === 'holdingsMode') holdingsModeChanged = true;
           if (k === 'launcherMode') launcherModeChanged = true;
@@ -1766,7 +1775,9 @@
     const localSettings = loadSettings();
     const localLogTs = loadLogState().lastTimestamp;
     for (const k of CLOUD_SYNC_KEYS) {
-      if (typeof snap[k] === 'string') Store.set(k, snap[k]);
+      // A missing key is NOT a clear (the pushing device may never have had it, or
+      // runs a build that does not sync it). A clear arrives as an empty value.
+      if (typeof snap[k] === 'string' && snap[k].length) Store.set(k, snap[k]);
     }
     // Never move this device's log watermark backwards: an older one from
     // another device would make the next poll deep-backfill buys already logged here.
@@ -1812,14 +1823,46 @@
   function cloudPushSoon() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
     if (cloudPushTimer) clearTimeout(cloudPushTimer);
-    cloudPushTimer = setTimeout(() => { cloudPush().catch((e) => log('cloud push failed', e)); }, CLOUD_PUSH_DEBOUNCE_MS);
+    cloudPushTimer = setTimeout(() => {
+      const run = cloudPendingSettings ? cloudSettingsReconcile() : cloudPush();
+      run.catch((e) => log('cloud push failed', e));
+    }, CLOUD_PUSH_DEBOUNCE_MS);
   }
   // The hook every saver calls. Stamps this device's data as freshly changed (so
   // newest-wins favors it) and schedules a debounced push.
-  function cloudTouchImpl() {
+  // `settingsKeys` is set only by saveSettings: a settings change is not proof the
+  // lots/sales copy here is newer than the cloud's, so it must NOT stamp. It is
+  // parked and pushed by cloudSettingsReconcile, which adopts a newer snapshot first.
+  let cloudPendingSettings = null;
+  function cloudTouchImpl(settingsKeys) {
     if (!cloudEnabled() || !cloudSignedIn()) return;
+    if (Array.isArray(settingsKeys) && settingsKeys.length) {
+      cloudPendingSettings = { ...(cloudPendingSettings || {}) };
+      for (const k of settingsKeys) cloudPendingSettings[k] = settings[k];
+      cloudPushSoon();
+      return;
+    }
     const m = cloudLoadMeta(); m.dataModifiedAt = Date.now(); cloudSaveMeta(m);
     cloudPushSoon();
+  }
+  // Pushes a settings edit without letting this device's stale lots/sales win over a
+  // newer cloud snapshot that has not been pulled yet: adopt the snapshot first (it
+  // keeps device-local settings), re-apply the edit the user just made, then push.
+  async function cloudSettingsReconcile() {
+    const pending = cloudPendingSettings;
+    cloudPendingSettings = null;
+    if (!pending) return;
+    const a = cloudLoadAuth();
+    if (!a) return;
+    const cloud = await cloudFsGet(a.uid);
+    const localAt = Number(cloudLoadMeta().dataModifiedAt || 0);
+    if (cloud && cloud.updatedAt > localAt) {
+      cloudApplySnapshot(cloud.data);
+      cloudSaveMeta({ ...cloudLoadMeta(), dataModifiedAt: cloud.updatedAt, lastSyncAt: Date.now() });
+    }
+    settings = { ...loadSettings(), ...pending };
+    Store.set(SETTINGS_KEY, JSON.stringify(settings));
+    await cloudPush();
   }
   // Min gap between automatic cloud reconciles on the PDA (see cloudInitFromLoad).
   const CLOUD_PULL_MIN_INTERVAL_MS = 3 * 60 * 1000;
@@ -1870,25 +1913,32 @@
     } finally { cloudBusy = false; }
   }
   async function cloudDisableAndDelete() {
+    const a = cloudLoadAuth();
+    try {
+      if (a) await cloudFsDelete(a.uid); // also deletes the chunk documents
+    } catch (e) {
+      // Nothing was deleted: keep sync on and the auth in place so it can be retried.
+      showToast('FLIPR: cloud delete failed - ' + (e && e.message ? e.message : e) + '. Sync is still on; try again.');
+      throw e;
+    }
+    // The debug upload is cloud data too - a "delete my cloud data" must not
+    // leave it behind. Best effort: the main delete above is the important one.
+    try { if (a) await debugFsDelete(a.uid); } catch (e) { log('debug delete failed', e); }
     setCloudEnabled(false);
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
-    const a = cloudLoadAuth();
-    try { if (a) await cloudFsDelete(a.uid); } finally {
-      // The debug upload is cloud data too - a "delete my cloud data" must not
-      // leave it behind. Best effort: the main delete above is the important one.
-      try { if (a) await debugFsDelete(a.uid); } catch (e) { log('debug delete failed', e); }
-      cloudSaveAuth(null); cloudIdToken = null; cloudIdTokenExpiry = 0; cloudSaveMeta({});
-    }
+    cloudSaveAuth(null); cloudIdToken = null; cloudIdTokenExpiry = 0; cloudSaveMeta({});
   }
-  // Used by "Reset all data" when sync is on: wipe the cloud copy too so a local
-  // reset does not get silently restored from the cloud on the next load, and so
-  // the user's other devices clear as well. Sync stays on.
+  // Used by "Reset all data" when sync is on: overwrite the cloud copy with the
+  // cleared data so the user's other devices adopt it. Only deleting the copy let
+  // the next device to sync push its old data straight back. Sync stays on.
   async function cloudWipe() {
     const a = cloudLoadAuth(); if (!a) return;
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
-    try { await cloudFsDelete(a.uid); } catch (e) { log('cloud wipe failed', e); }
     try { await debugFsDelete(a.uid); } catch (e) { log('debug wipe failed', e); }
     cloudSaveMeta({ dataModifiedAt: Date.now(), lastSyncAt: Date.now() });
+    // Read first so the overwrite also removes every old chunk document.
+    try { await cloudFsGet(a.uid); } catch (e) { log('cloud wipe read failed', e); }
+    try { await cloudPush(); } catch (e) { log('cloud wipe failed', e); }
   }
 
   const CloudSync = {
@@ -1923,6 +1973,10 @@
   // each other as before.
   const statsKeyOf = (s) => (s ? `${s.dmg ?? ''}|${s.acc ?? ''}|${s.armor ?? ''}|${s.quality ?? ''}|${s.bonusPct ?? ''}|${s.bonusName ?? ''}` : null);
 
+  // Torn sends uid 0 for stackables: 0 means "no per-copy id", not a copy id.
+  // Old lots may have stored it; it is ignored wherever read, never migrated.
+  const realUid = (u) => (Number(u) > 0 ? Number(u) : null);
+
   // Merges into an existing open lot of the same item at the same price
   // (rounded to the nearest dollar, since Torn prices are whole dollars and
   // dom-text/api-log can derive a unit cost with tiny floating-point noise)
@@ -1937,12 +1991,13 @@
   // `uid` (optional) is Torn's per-copy instance id, available only from the API buy
   // path (the instant DOM "You bought" text has none). It is what lets a later sale
   // match the EXACT copy it came from (see consumeLotsForSale). Kept as a `uids`
-  // ARRAY because a lot can hold several merged copies; only non-null uids are
-  // tracked, so stackables (uid null) just carry an empty list and behave as before.
+  // ARRAY because a lot can hold several merged copies; only real uids are
+  // tracked, so stackables (uid null or 0) just carry an empty list.
   function addLot(itemName, qty, unitCost, source, stats, uid, seller, atMs) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     unitCost = Number(unitCost);
+    uid = realUid(uid);
     if (!itemName || !(qty > 0) || !(unitCost >= 0)) return null;
     stats = stats && (stats.dmg != null || stats.acc != null || stats.armor != null || stats.quality != null || stats.bonusPct != null) ? stats : null;
     const statsKey = statsKeyOf(stats);
@@ -1955,7 +2010,8 @@
         normalize(l.itemName) === normalize(itemName) &&
         Math.round(l.unitCost) === Math.round(unitCost) &&
         (l.statsKey ?? null) === statsKey &&
-        // Different sellers stay separate lots: a mug credit belongs to one seller's purchase.
+        // Different sellers stay separate lots: who a purchase came from is part of
+        // what makes two otherwise identical lots different.
         (l.seller ?? null) === sellerKey
     );
     if (existing) {
@@ -1978,7 +2034,7 @@
       unitCost,
       // The purchase's own time (the log entry's timestamp, or the on-page sighting),
       // NOT the moment this runs: a poll can see an entry up to 15 minutes late, and a
-      // lot stamped "now" then sorts after a sale or a mug that really came later.
+      // lot stamped "now" then sorts after a sale that really came later.
       ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : (Number(atMs) || Date.now()),
       source: source || 'unknown', // 'dom-text' (instant page-text read) or 'api-log:<entryId>' (API poll)
       stats, // { dmg, acc } best-effort DOM read, or null if not captured/not applicable
@@ -1987,18 +2043,8 @@
       // already tracks is never stored again - see the merge branch above.
       uids: uid != null && !lots.some((l) => Array.isArray(l.uids) && l.uids.includes(uid)) ? [uid] : [],
       // Who you bought from, straight off the log entry's data.seller. null on
-      // the instant DOM path, which never sees one. This is the join key a mug
-      // credit matches on.
+      // the instant DOM path, which never sees one.
       seller: sellerKey,
-      // Total mugged back off this seller and credited against THIS lot.
-      // Deliberately kept separate from unitCost rather than folded into it:
-      // what you paid and what you clawed back are different facts, and a
-      // destructive edit could not be undone or explained later. Effective cost
-      // is unitCost - mugCredit/qty, computed where it is displayed.
-      mugCredit: 0,
-      // Log entry ids already credited here, so a re-poll of the same mug cannot
-      // discount the same lot twice.
-      mugRefs: [],
     };
     lots.push(lotEntry);
     saveLots(lots);
@@ -2013,18 +2059,20 @@
   // as a hint that resolves to a same-name-same-price lot either way. Never creates or
   // removes a lot, so it cannot affect the purchase-dedup guarantees.
   function annotateLotUid(itemName, unitCost, uid) {
+    uid = realUid(uid);
     if (uid == null) return;
     // One physical copy, one lot: never add a uid that another lot already
     // tracks. Two devices annotating the same purchase used to put one uid in
     // two lots (debug export), which makes every later exact match ambiguous.
-    if (lots.some((l) => l.qty > 0 && Array.isArray(l.uids) && l.uids.includes(uid))) return;
+    const knownUids = (l) => (Array.isArray(l.uids) ? l.uids.filter((u) => realUid(u) != null) : []);
+    if (lots.some((l) => l.qty > 0 && knownUids(l).includes(uid))) return;
     const key = normalize(itemName);
     const price = Math.round(Number(unitCost));
     let target = null;
     for (const l of lots) {
       if (l.qty <= 0 || normalize(l.itemName) !== key || Math.round(l.unitCost) !== price) continue;
       if (!Array.isArray(l.uids)) l.uids = [];
-      if (l.uids.includes(uid) || l.uids.length >= l.qty) continue; // already known, or no free slot
+      if (knownUids(l).includes(uid) || knownUids(l).length >= l.qty) continue; // already known, or no free slot
       if (!target || l.ts > target.ts) target = l;
     }
     if (target) {
@@ -2085,12 +2133,11 @@
       if (lotEntry.qty <= 0) continue;
       const key = lumpKeyOf(lotEntry);
       if (!byItem.has(key)) {
-        byItem.set(key, { key, itemName: lotEntry.itemName, qty: 0, totalCost: 0, mugCredit: 0, stats: lotEntry.stats ?? null });
+        byItem.set(key, { key, itemName: lotEntry.itemName, qty: 0, totalCost: 0, stats: lotEntry.stats ?? null });
       }
       const h = byItem.get(key);
       h.qty += lotEntry.qty;
-      h.totalCost += Math.max(0, lotEntry.qty * lotEntry.unitCost - (lotEntry.mugCredit || 0));
-      h.mugCredit += lotEntry.mugCredit || 0;
+      h.totalCost += lotEntry.qty * lotEntry.unitCost;
     }
     return [...byItem.values()]
       .map((h) => ({ ...h, avgCost: h.totalCost / h.qty }))
@@ -2119,16 +2166,6 @@
   // each individual purchase price. Both shapes expose the same
   // {id, itemName, qty, unitCost} contract so every caller below can stay
   // agnostic to which mode is active.
-  // What a unit of this entry ACTUALLY cost, after money mugged back off the seller.
-  // Safe for both display modes: lump entries carry no mugCredit (it is already netted
-  // into avgCost by getHoldings), so the subtraction is a no-op and cannot double-count.
-  function effectiveUnitCost(entry) {
-    const qty = Math.max(1, Number(entry.qty) || 1);
-    const credit = Number(entry.mugCredit) || 0;
-    // Floored at 0: mugging back more than you paid is a free win, not a negative cost.
-    return Math.max(0, (Number(entry.unitCost) * qty - credit) / qty);
-  }
-
   function getDisplayEntries() {
     if (settings.holdingsMode === 'lump') {
       return getHoldings().map((h) => ({
@@ -2195,10 +2232,8 @@
     if (!taken.length) return null;
     const snapshot = taken.map((l) => JSON.parse(JSON.stringify(l)));
     const qty = snapshot.reduce((s, l) => s + (Number(l.qty) || 0), 0);
-    // Cost basis exactly as getHoldings books it: qty*unitCost, floored at 0. The
-    // mugCredit term is 0 in the public build (which carries no mug credits) and is
-    // kept only so this ports back cleanly if/when mug credits land on public lots.
-    const cost = snapshot.reduce((s, l) => s + Math.max(0, (Number(l.qty) || 0) * (Number(l.unitCost) || 0) - (Number(l.mugCredit) || 0)), 0);
+    // Cost basis exactly as getHoldings books it: qty*unitCost.
+    const cost = snapshot.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.unitCost) || 0), 0);
     disposals.push({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       ts: Date.now(),
@@ -2211,9 +2246,11 @@
       lots: snapshot,
     });
     const takenIds = new Set(taken.map((l) => l.id));
+    const lotsBefore = lots;
     lots = lots.filter((l) => !takenIds.has(l.id));
-    saveDisposals();
-    saveLots(lots);
+    // Both or neither: a record without the Holdings change makes Undo ADD the items.
+    if (!saveLots(lots)) { lots = lotsBefore; disposals.pop(); return null; }
+    if (!saveDisposals()) { lots = lotsBefore; disposals.pop(); saveLots(lots); return null; }
     return disposals[disposals.length - 1];
   }
 
@@ -2291,8 +2328,8 @@
     // matching item is taken per set (a set needs one of each member).
     const byItem = new Map();
     for (const l of lots) {
-      if (!((Number(l.qty) || 0) > 0) || !matcher(l.itemName)) continue;
-      const k = lumpKeyOf(l);
+      if (!((Number(l.qty) || 0) > 0) || importHidesLot(l) || !matcher(l.itemName)) continue;
+      const k = normalize(l.itemName); // a set needs `sets` of each ITEM, whatever its stats
       if (!byItem.has(k)) byItem.set(k, []);
       byItem.get(k).push(l);
     }
@@ -2318,7 +2355,7 @@
         copy.id = `mx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         snapshot.push(copy);
         totalQty += take;
-        totalCost += Math.max(0, take * unitCost - (Number(lot.mugCredit) || 0));
+        totalCost += take * unitCost;
         if (take >= have) removeIds.add(lot.id);
         else lot.qty = have - take;
         need -= take;
@@ -2482,6 +2519,7 @@
       lots: JSON.parse(JSON.stringify(lots)),
       pointsLots: JSON.parse(JSON.stringify(pointsLots)),
       sales: JSON.parse(JSON.stringify(salesData)),
+      bench: JSON.stringify(sellBench),
     };
     const r = salesData.recent[idx];
     const qty = Number(r.qty) || 0;
@@ -2489,6 +2527,14 @@
     const mCost = Number(r.matchedCost) || 0;
     unbookSale(r);
     salesData.recent.splice(idx, 1);
+    const benchKey = normalize(r.itemName);
+    const row = r.market !== 'points' && r.market !== 'shop' && sellBench.items[benchKey];
+    if (row) {
+      row.qty -= qty;
+      row.proceeds -= Number(r.proceeds) || 0;
+      if (!(row.qty > 0)) delete sellBench.items[benchKey];
+      saveSellBench();
+    }
     let restored = '';
     if (mQty > 0) {
       if (r.market === 'points') {
@@ -2506,6 +2552,8 @@
       lots = snap.lots;
       pointsLots = snap.pointsLots;
       salesData = snap.sales;
+      sellBench = JSON.parse(snap.bench);
+      saveSellBench();
       saveLots(lots);
       savePointsStats(pointsLots);
       saveSales(salesData);
@@ -2558,23 +2606,7 @@
     }, (val) => {
       const raw = String(val).trim();
       if (raw === '') delete rec.manualCost;
-      else rec.manualCost = Math.max(0, parseMoneyInput(raw) || 0);
-      saveSales(salesData);
-    });
-  }
-
-  // Click a matched sale row to record the mug you took off that seller, for a buy-mug
-  // whose goods were already sold (no lot left to carry the credit). Display-only, like
-  // the manual cost basis: never written into the frozen lifetime totals. Blank or 0 clears.
-  function startSaleMugEdit(metaSpan, rec) {
-    startInlineEdit(metaSpan, {
-      value: Number(rec.mugCredit) > 0 ? String(Math.round(Number(rec.mugCredit))) : '',
-      placeholder: 'mug amount',
-      title: 'Enter to save, Escape to cancel, blank to clear',
-    }, (val) => {
-      const v = Math.max(0, parseMoneyInput(String(val).trim()) || 0);
-      if (v > 0) rec.mugCredit = v;
-      else delete rec.mugCredit;
+      else if (Number.isFinite(parseMoneyInput(raw))) rec.manualCost = Math.max(0, parseMoneyInput(raw)); // a typo is not "free"
       saveSales(salesData);
     });
   }
@@ -2606,6 +2638,7 @@
       value: String(entry.qty),
       title: 'Enter to save, Escape to cancel',
     }, (val) => {
+      if (!/^\s*[\d,]+\s*$/.test(val)) return; // an empty box is not "0 units, delete the row"
       const v = Math.floor(Number(String(val).replace(/[^0-9]/g, '')));
       if (Number.isFinite(v) && v >= 0 && v !== entry.qty) {
         if (!setEntryQty(entry.id, v) && entry.isLump) {
@@ -2641,6 +2674,7 @@
       // (recordSale mutates lots via consumeLotsForSale AND grows salesData).
       const lotsBackup = JSON.parse(JSON.stringify(lots));
       const salesBackup = JSON.parse(JSON.stringify(salesData));
+      const benchBackup = JSON.stringify(sellBench);
       const rowKey = entry.isLump ? String(entry.id).slice(LUMP_ID_PREFIX.length) : null;
       const prefer = rowKey != null ? (l) => lumpKeyOf(l) === rowKey : (l) => l.id === entry.id;
       const rec = recordSale(entry.itemName, qty, proceeds, 0, 'manual', Math.floor(Date.now() / 1000), null, prefer);
@@ -2650,6 +2684,7 @@
         showToast(`${entry.itemName}: sold for ${money(proceeds)} \u00B7 ${money(Math.abs(p))} ${verb}.`, () => {
           lots = lotsBackup; saveLots(lots);
           salesData = salesBackup; saveSales(salesData);
+          sellBench = JSON.parse(benchBackup); saveSellBench();
           renderAll();
         });
       }
@@ -2745,7 +2780,7 @@
 
   function resetPointsStats() {
     pointsLots = [];
-    Store.del(POINTS_STATS_KEY);
+    savePointsStats(pointsLots); // stored empty, not deleted: that is how a clear syncs
   }
 
   // One-time cleanup for anyone who already had "Points" purchases logged
@@ -2806,11 +2841,6 @@
         if (!Array.isArray(first.uids)) first.uids = [];
         for (const u of l.uids) if (!first.uids.includes(u)) first.uids.push(u);
       }
-      first.mugCredit = (Number(first.mugCredit) || 0) + (Number(l.mugCredit) || 0);
-      if (Array.isArray(l.mugRefs)) {
-        if (!Array.isArray(first.mugRefs)) first.mugRefs = [];
-        for (const r of l.mugRefs) if (!first.mugRefs.includes(r)) first.mugRefs.push(r);
-      }
       first.ts = Math.min(Number(first.ts) || 0, Number(l.ts) || 0);
       changed = true;
     }
@@ -2858,24 +2888,7 @@
   // A sale of crime/OC loot, or of anything bought before FLIPR was installed, matches
   // nothing and comes back all-untracked - honest, not a bug. The consumed lot's stats
   // ride along only for display.
-  // Per-remaining-unit mug credit on a lot. Uses the lot's CURRENT qty, so it must be
-  // read before that qty is decremented. Returns 0 for an empty or credit-less lot.
-  function creditPerUnit(lot) {
-    const credit = Number(lot.mugCredit) || 0;
-    const qty = Number(lot.qty) || 0;
-    return qty > 0 ? credit / qty : 0;
-  }
-
-  // Remove the mug credit belonging to `take` units, leaving the rest on the units that
-  // stay. Keeps a partially-sold lot's remaining basis correct: 15 packs with a
-  // $5,983,069 credit, sell 5, and the 10 left keep $3,988,713 - same $4,001,129 effective
-  // cost per unit as before, which is exactly what getHoldings should still report.
-  function drawDownMugCredit(lot, take) {
-    const credit = Number(lot.mugCredit) || 0;
-    if (!(credit > 0)) return;
-    lot.mugCredit = Math.max(0, credit - creditPerUnit(lot) * take);
-  }
-
+  //
   // `prefer` (optional) is a lot predicate: matching lots are consumed FIRST (still
   // oldest-first among themselves), then plain FIFO for any remainder. Only the manual
   // "sell this row" entry passes it, so the row you clicked is the one that sells -
@@ -2883,6 +2896,7 @@
   // OLDEST same-name lot's cost instead. Auto-detected sales pass nothing (unchanged).
   function consumeLotsForSale(itemName, qty, saleUid, prefer) {
     const key = normalize(itemName);
+    saleUid = realUid(saleUid);
     let remaining = qty;
     let matchedQty = 0;
     let matchedCost = 0;
@@ -2896,8 +2910,7 @@
       );
       if (exact) {
         matchedQty += 1;
-        matchedCost += Math.max(0, exact.unitCost - creditPerUnit(exact));
-        drawDownMugCredit(exact, 1);
+        matchedCost += exact.unitCost;
         if (exact.stats) matchedStats = exact.stats;
         exact.uids = exact.uids.filter((u) => u !== saleUid);
         exact.qty -= 1;
@@ -2914,8 +2927,7 @@
         if (remaining <= 0) break;
         const take = Math.min(lot.qty, remaining);
         matchedQty += take;
-        matchedCost += Math.max(0, take * lot.unitCost - creditPerUnit(lot) * take);
-        drawDownMugCredit(lot, take);
+        matchedCost += take * lot.unitCost;
         if (matchedStats === null && lot.stats) matchedStats = lot.stats;
         lot.qty -= take;
         // Drop the consumed copies' uids from the front so the lot's uid list never
@@ -2948,6 +2960,7 @@
     fee = Number(fee) || 0;
     if (!itemName || !(qty > 0) || !(proceeds >= 0)) { Diag.bump('saleRejected:badArgs'); return null; }
 
+    const before = JSON.stringify(market === 'points' ? pointsLots : lots);
     const { matchedQty, matchedCost, matchedStats } =
       market === 'points'
         ? Object.assign({ matchedStats: null }, consumePointsForSale(qty))
@@ -3010,21 +3023,33 @@
     // excluded here (like points) - they would drag your realized-sell benchmark
     // below what the item actually fetches on the market.
     if (market !== 'points' && market !== 'shop') noteSaleForBench(itemName, qty, proceeds, ts);
-    saveSellBench();
 
     // Seed (if needed) BEFORE pushing, so a first-time seed can't count this sale twice.
     bookItemSale(itemLedger(), record, 1);
     salesData.recent.push(record);
     // Keep only the most recent RECENT_SALES_MAX detail rows. The running totals and
-    // the day/item ledgers carry everything older, but a hand-entered cost basis or a
-    // sale-level mug credit lives ONLY on its row - so fold those in first, or the
-    // displayed profit would silently drop when the row ages out.
+    // the day/item ledgers carry everything older, but a hand-entered cost basis lives
+    // ONLY on its row - so fold that in first, or the displayed profit would silently
+    // drop when the row ages out.
     if (salesData.recent.length > RECENT_SALES_MAX) {
+      salesData.recent.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0)); // imports append old rows
       const dropCount = salesData.recent.length - RECENT_SALES_MAX;
       foldDroppedSales(salesData.recent.slice(0, dropCount));
       salesData.recent = salesData.recent.slice(-RECENT_SALES_MAX);
     }
-    saveSales(salesData);
+    const saved = saveSales(salesData);
+    // Nothing stored means nothing booked: a retry would see the sale as new, so put
+    // back what matching consumed and reload the ledgers.
+    if (!saved) {
+      // shortcut: if storage is so full that this restore fails too, the consumption
+      // stays stored; a full fix needs one atomic write of lots + sales.
+      if (matchedQty > 0 && market === 'points') { pointsLots = JSON.parse(before); savePointsStats(pointsLots); }
+      else if (matchedQty > 0) { lots = JSON.parse(before); saveLots(lots); }
+      salesData = loadSales();
+      sellBench = loadSellBench();
+      return null;
+    }
+    saveSellBench();
     // A recorded sale is the signal that proves the whole sell path reached storage
     // for this device - split by market so 'all trades, no market sells' is legible.
     Diag.bump('salesRecorded');
@@ -3034,9 +3059,9 @@
 
   function clearSalesHistory() {
     salesData = { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
-    Store.del(SALES_KEY);
+    saveSales(salesData); // stored empty, not deleted: that is how a clear syncs
     sellBench = { seeded: false, items: {} };
-    Store.del(SELL_BENCH_KEY);
+    saveSellBench();
   }
 
   // Player request (-KD, 2026-11-28): clear the running "Realized profit" + Recent
@@ -3267,6 +3292,7 @@
     }
     const out = [];
     for (const [name, group] of groups) {
+      group.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0)); // oldest flagged first
       let invLeft = Math.max(0, invByName.get(name) || 0);
       const plan = new Map();
       const add = (l, qty, uids) => {
@@ -3600,7 +3626,7 @@
     /* Default look (2.54+): dark #1c1c1c,
        teal #7cc accent, grey buttons, 6px radius, system font). Structure and
        class names match the classic look - only the palette differs. */
-    /* 300 -> 380. A Holdings row now carries name, quantity, unit price, mug credit and
+    /* 300 -> 380. A Holdings row now carries name, quantity, unit price and
        a whole-lot profit figure; at 300px that could not fit without ellipsis eating
        something that mattered. */
     /* ----------------------------------------------------------------------
@@ -3740,7 +3766,7 @@
       padding: 4px 0; border-bottom: 1px solid var(--flipr-divider); gap: 4px; }
     .flipr-holding:last-child { border-bottom: none; }
     /* min-width stops the name being crushed to nothing. It is the only flex:1 item, so
-       it absorbed every squeeze: once a row carried price + "mug -$5,983,069" + the
+       it absorbed every squeeze: once a row carried price + a cost figure + the
        break-even flag + the X, "Drug Pack" rendered as "Drug ..." in a 302px panel.
        The meta may now shrink and ellipsis too (its full text is on hover), because a
        readable item name matters more than the tail of the cost string. */
@@ -4534,12 +4560,6 @@
           <button class="flipr-btn flipr-btn-danger" id="flipr-cloud-delete" style="display:none;">Delete my cloud data</button>
         </div>
         <div class="flipr-section">
-          <h4>Mug credits</h4>
-          <div class="flipr-hint">A buy-mug takes money straight back off what you paid, so it belongs in the cost basis. The live poller only reads forward, and a mug seen before its purchase was attributed is left behind the watermark for good. This re-reads the last 48 hours, attaches sellers to purchases that lack them, and applies any mug credits it can match. It never creates lots and never moves the watermark.</div>
-          <button class="flipr-btn flipr-btn-block" id="flipr-mug-repair-btn">Rescan last 48h for mug credits</button>
-          <div id="flipr-mug-repair-status" class="flipr-holding-meta"></div>
-        </div>
-        <div class="flipr-section">
           <h4>Debug export${q('debug')}</h4>
           <div class="flipr-hint">For the script maintainer. Never includes your API key.</div>
           <button class="flipr-btn flipr-btn-block" id="flipr-debug-export-btn">Copy debug export</button>
@@ -4872,6 +4892,8 @@
     if (currentPanelPos()) applyPanelPosition();
   });
 
+  // A drag that ended without a click must not eat the next tap.
+  $('#flipr-header').addEventListener('pointerdown', () => { justDragged = false; });
   $('#flipr-header').addEventListener('click', () => {
     if (justDragged) {
       justDragged = false;
@@ -5213,17 +5235,22 @@
   // open trade if we are on trade.php, and (if cloud sync is on) pull the cloud
   // copy now, bypassing the load throttle. pollLog/readTradeLog/CloudSync are all
   // defined in this IIFE and in scope by the time this click can fire.
-  $('#flipr-scan-now').addEventListener('click', () => {
+  $('#flipr-scan-now').addEventListener('click', async () => {
     const statusEl = $('#flipr-scan-now-status');
     if (!getApiKey()) {
       if (statusEl) statusEl.textContent = 'Save your Torn API key (below) first, then Scan now.';
       return;
     }
     if (statusEl) statusEl.textContent = 'Scanning...';
-    try { pollLog(true); } catch (e) { log('manual Scan now: pollLog failed', e); }
+    // pollLog never throws: it returns the reason when the scan failed.
+    const failed = await pollLog(true);
+    if (failed) {
+      if (statusEl) statusEl.textContent = 'Scan failed: ' + failed;
+      return;
+    }
     try { if (/\/trade\.php/i.test(location.pathname)) readTradeLog(); } catch (e) { log('manual Scan now: readTradeLog failed', e); }
-    try { if (CloudSync && CloudSync.pullNow) CloudSync.pullNow(); } catch (e) { log('manual Scan now: cloud pull failed', e); }
-    if (statusEl) setTimeout(() => { statusEl.textContent = 'Last scan: ' + new Date().toLocaleTimeString(); }, 50);
+    try { if (CloudSync && CloudSync.pullNow) await CloudSync.pullNow(); } catch (e) { log('manual Scan now: cloud pull failed', e); }
+    if (statusEl) statusEl.textContent = 'Last scan: ' + new Date().toLocaleTimeString();
   });
 
   // On-demand re-read of the last week. Safe to repeat: processLogEntries never
@@ -5303,13 +5330,14 @@
         if (typeof indexedDB === 'undefined' || !indexedDB) { box.checked = false; paint('IndexedDB is not available in this browser.'); return; }
         paint('Turning extra storage on... reloading.');
         box.disabled = true;
-        await idbWipe(); // fresh start: never mistake an old store for newer data
+        try { await idbWipe(); } // fresh start: never mistake an old store for newer data
+        catch (e) { box.disabled = false; box.checked = false; paint('Could not prepare extra storage.'); return; }
         try { localStorage.setItem(IDB_FLAG_KEY, '1'); } catch (e) { box.disabled = false; box.checked = false; paint('Could not save the setting.'); return; }
         setTimeout(() => location.reload(), 600);
       } else {
         box.disabled = true;
         paint('Moving data back to browser storage...');
-        const res = await idbRestore();
+        const res = await idbRestore().catch((e) => ({ ok: false, message: 'Could not move data back: ' + (e && e.message) }));
         box.disabled = false;
         if (!res.ok) { box.checked = true; paint(res.message); return; }
         try { localStorage.removeItem(IDB_FLAG_KEY); } catch (e) { /* ignore */ }
@@ -5472,7 +5500,7 @@
       const saveBtn = document.createElement('button');
       saveBtn.className = 'flipr-btn';
       saveBtn.textContent = 'Save';
-      saveBtn.addEventListener('click', () => {
+      saveBtn.addEventListener('click', async () => {
         const key = input.value.trim();
         if (!API_KEY_REGEX.test(key)) {
           setLogStatus('That does not look like a valid API key.');
@@ -5486,7 +5514,7 @@
         renderApiKeySection();
         refreshStatusLine();
         setLogStatus('Checking...');
-        pollLog(true);
+        pollLog(true); // sets its own status line, failures included
       });
       row.appendChild(input);
       row.appendChild(saveBtn);
@@ -5572,7 +5600,7 @@
         cloudRefreshStatus();
       } else {
         if (statusEl) statusEl.textContent = 'Turning off and deleting cloud copy...';
-        try { await CloudSync.disableAndDelete(); } catch (e) { /* best effort; flag is already off */ }
+        try { await CloudSync.disableAndDelete(); } catch (e) { /* failed delete: sync stays on, toast already shown */ }
         cloudRefreshStatus();
       }
     });
@@ -5679,12 +5707,6 @@
       // Each `museum` record carries the set name, qty consumed, points, and snapshot
       // lots for undo; `auto:true` marks the ones the museum poll created.
       disposals: { count: disposals.length, records: disposals },
-      // Unmatched mug credits waiting for their purchase to become attributable
-      // (seller backfill). Capped at PENDING_MUG_MAX and each is dropped after a
-      // day. A mug that never matches is usually one whose purchase lot was fully
-      // sold (a lot is deleted once its qty reaches 0) or that came from a player
-      // you never bought from.
-      pendingMugs: loadPendingMugs(),
       holdings: getHoldings(),
       // Each lot's `source` is either 'dom-text' (instant on-page confirmation
       // read) or 'api-log:<entryId>' (API poll fallback).
@@ -5737,29 +5759,6 @@
 
   // One-way debug export only, no Import - there's nothing to restore since
   // settings/holdings are already edited live in this panel.
-  // Disabled while running: the pass makes an API call and mutates lots, and a
-  // second concurrent run could credit the same mug from two overlapping fetches
-  // before either had written mugRefs.
-  $('#flipr-mug-repair-btn').addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    const status = $('#flipr-mug-repair-status');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    const label = btn.textContent;
-    btn.textContent = 'Rescanning...';
-    try {
-      await repairMugCredits((msg) => {
-        status.textContent = msg;
-      });
-    } catch (err) {
-      status.textContent = 'Failed: ' + (err && err.message ? err.message : err);
-      log('mug repair failed', err);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = label;
-    }
-  });
-
   $('#flipr-debug-export-btn').addEventListener('click', () => {
     const area = $('#flipr-debug-export-area');
     area.value = JSON.stringify(buildDebugExport(), null, 2);
@@ -5767,7 +5766,7 @@
     area.focus();
     area.select();
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(area.value);
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(area.value).catch(() => {});
     } catch (err) {
       // clipboard API unavailable - textarea is already selected for manual copy
     }
@@ -6002,8 +6001,6 @@
         const metaText = (fee > 0
           ? `${money(entry.unitCost)} ${costLabel} \u00B7 b/e ${money(breakeven(entry.unitCost, fee))}`
           : `${money(entry.unitCost)} ${costLabel}`)
-          // Shown, not merely netted off: a silent credit looks like a hand-edited price.
-          + (entry.mugCredit > 0 ? ` \u00B7 mug -${money(entry.mugCredit)}` : '')
           + formatStats(entry.stats);
 
         // Name and the "\u00D7N" count are separate children so ONLY the count is
@@ -6036,16 +6033,7 @@
         // reach you. Silent when there is no sale history - an unknown must never
         // read as approval.
         let breakEvenFlag = null;
-        // MUST be the mug-adjusted cost, not entry.unitCost. In "separate" mode an entry
-        // is a raw lot: unitCost is what you HANDED OVER and mugCredit sits beside it as
-        // a separate field. Judging the raw figure called three genuinely profitable
-        // buy-mugs a loss - Drug Packs at $4,400,000 with $5,983,069 mugged back are
-        // really $4,001,129/unit against a $4,172,000 realized sell price, a $170,871
-        // WIN shown as a $228,000 loss. That is the exact opposite of the answer, on the
-        // one feature whose entire job is to stop bad buys.
-        // In "lump" mode unitCost is already h.avgCost (net of credits) and mugCredit is
-        // absent, so the same expression is a no-op there - see getDisplayEntries.
-        const verdict = judgeBuyPrice(entry.itemName, breakeven(effectiveUnitCost(entry), fee));
+        const verdict = judgeBuyPrice(entry.itemName, breakeven(entry.unitCost, fee));
         if (verdict) {
           const flag = document.createElement('span');
           flag.className = 'flipr-holding-meta';
@@ -6061,16 +6049,13 @@
           const lotProfit = verdict.marginPerUnit * lotQty;
           flag.textContent = (lotProfit < 0 ? '\u25BC ' : '\u25B2 ') + money(Math.abs(lotProfit));
 
-          const effUnit = effectiveUnitCost(entry);
           const paid = Number(entry.unitCost) * lotQty;
-          const credit = Number(entry.mugCredit) || 0;
           flag.title =
             `If you sold all ${lotQty} at your realized ${money(verdict.bench.unit)} each `
             + `(${verdict.bench.qty} sold so far):\n`
             + `  sell   ${money(verdict.bench.unit * lotQty)}\n`
             + `  paid   ${money(paid)}\n`
-            + (credit > 0 ? `  mug    +${money(credit)}\n` : '')
-            + `  cost   ${money(paid - credit)}  (${money(effUnit)} per unit)\n`
+            + `  cost   ${money(paid)}  (${money(entry.unitCost)} per unit)\n`
             + `  ------\n`
             + `  ${lotProfit < 0 ? 'LOSS' : 'PROFIT'}  ${money(Math.abs(lotProfit))}`
             + `  (${money(Math.abs(verdict.marginPerUnit))} per unit)\n\n`
@@ -6154,7 +6139,7 @@
       return;
     }
 
-    const totalQty = pointsLots.reduce((sum, p) => sum + p.qty, 0);
+    const totalQty = pointsLots.reduce((sum, p) => sum + Number(p.qty), 0);
     const totalSpent = pointsLots.reduce((sum, p) => sum + p.qty * p.unitCost, 0);
     summaryEl.textContent = `${totalQty.toLocaleString('en-US')} pts held \u00B7 ${money(totalSpent)} cost`;
 
@@ -6313,10 +6298,10 @@
   function wheelCycleSelect(e) {
     const select = e.currentTarget;
     if (select.disabled || select.options.length < 2) return;
-    e.preventDefault();
     const dir = e.deltaY > 0 ? 1 : -1;
     const next = select.selectedIndex + dir;
-    if (next < 0 || next >= select.options.length) return;
+    if (next < 0 || next >= select.options.length) return; // at either end the page scrolls
+    e.preventDefault();
     select.selectedIndex = next;
     select.dispatchEvent(new Event('change'));
   }
@@ -6334,18 +6319,18 @@
   $('#flipr-reset-btn').addEventListener('click', () => {
     const cloudOn = CloudSync.enabled() && CloudSync.signedIn();
     const msg = cloudOn
-      ? 'Clear all FLIPR purchase and sales history? This also deletes your cloud backup and clears your other synced devices. This cannot be undone.'
+      ? 'Clear all FLIPR purchase and sales history? This also empties your cloud backup and clears your other synced devices. This cannot be undone.'
       : 'Clear all FLIPR purchase and sales history? This cannot be undone.';
     if (!confirm(msg)) return;
     retireBackfill('reset');
     lots = [];
-    Store.del(STORAGE_KEY); // loadLots() already defaults to [] when the key is absent, same end state as saving '[]'
+    saveLots(lots); // stored empty, not deleted: that is how a clear syncs
     resetPointsStats();
     clearSalesHistory();
     // The "Traded for Points / Used" ledger is history too, and its records point
     // at lots that no longer exist after this - clear it with everything else.
     disposals = [];
-    Store.del(DISPOSALS_KEY);
+    saveDisposals(disposals);
     // The item-use reading anchors only Holdings that no longer exist after this.
     Store.del(INVENTORY_SNAPSHOT_KEY);
     // The processed-log-id ledger is deliberately KEPT, not cleared. The poll always
@@ -6357,9 +6342,7 @@
     logState = { lastTimestamp: Math.floor(Date.now() / 1000) };
     saveLogState(logState);
     recentlyLoggedDomFingerprints.clear();
-    Store.del(PENDING_TICKETS_KEY);
-    // A mug parked before the reset must not credit a lot created after it.
-    Store.del(PENDING_MUGS_KEY);
+    saveTickets({ dom: {}, api: {} });
     // Debug-upload consent is a choice, not data - reset it too so a cleared
     // install never keeps silently uploading.
     Store.del(DEBUG_UPLOAD_KEY);
@@ -6448,21 +6431,20 @@
     // which is Torn City Time and sorts lexicographically.
     const rows = salesExportRows;
     if (!rows.length) { showToast('No sales to export'); return; }
-    const cols = ['Date (TCT)', 'Item', 'Qty', 'Market', 'Proceeds', 'Fee', 'Matched qty', 'Matched cost', 'Profit', 'Mug credit', 'Manual cost basis', 'Adjusted profit'];
+    const cols = ['Date (TCT)', 'Item', 'Qty', 'Market', 'Proceeds', 'Fee', 'Matched qty', 'Matched cost', 'Profit', 'Manual cost basis', 'Adjusted profit'];
     const clean = (v) => String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' ').trim();
     const tsDate = (ms) => { const d = new Date(ms); return isNaN(d.getTime()) ? '' : d.toISOString().replace('T', ' ').slice(0, 19); };
     const lines = [cols.join('\t')];
     for (const r of rows) {
-      const credit = Number(r.mugCredit) || 0;
       // Manual cost basis only applies to no-basis sales; blank cell otherwise.
-      // Adjusted mirrors the on-screen row: proceeds - basis (+ mug) when a basis
-      // was entered, else flip profit + mug.
+      // Adjusted mirrors the on-screen row: proceeds - basis when a basis was
+      // entered, else flip profit.
       const hasManual = r.matchedQty === 0 && Number.isFinite(Number(r.manualCost));
       const manual = hasManual ? Number(r.manualCost) : '';
-      const adjusted = hasManual ? (r.proceeds - manual + credit) : (r.profit + credit);
+      const adjusted = hasManual ? (r.proceeds - manual) : r.profit;
       lines.push([
         tsDate(r.ts), clean(r.itemName), r.qty, r.market, r.proceeds, r.fee,
-        r.matchedQty, r.matchedCost, r.profit, credit, manual, adjusted,
+        r.matchedQty, r.matchedCost, r.profit, manual, adjusted,
       ].join('\t'));
     }
     const tsv = lines.join('\n');
@@ -7345,78 +7327,6 @@
     profitRow.appendChild(profitVal);
     summaryEl.appendChild(profitRow);
 
-    // Mug income (see MUG CREDIT): sold-goods credits are added to a net line; credits
-    // still on held lots are shown but not added, since they already cut those lots' cost.
-    const mugFromLots = lots.reduce((sum, l) => sum + (l.mugCredit || 0), 0);
-    // Sales carry their own credits for buy-mugs whose goods were already sold,
-    // where no lot survives to hold one. Both count toward the same total. Credits on
-    // rows that have aged out of `recent` are kept in salesData.mugDropped.
-    const mugFromSales = (Number(salesData.mugDropped) || 0)
-      + (salesData.recent || []).reduce((sum, r) => sum + (Number(r.mugCredit) || 0), 0);
-    const mugTotal = mugFromLots + mugFromSales;
-    if (mugTotal > 0) {
-      const mugRow = document.createElement('div');
-      mugRow.className = 'flipr-holding';
-      const mugName = document.createElement('span');
-      mugName.className = 'flipr-holding-name';
-      mugName.textContent = 'Mug credits (sold)';
-      mugName.title =
-        'Money mugged back on goods you have ALREADY SOLD. Those sales booked their profit '
-        + 'against the cost known at the time, so the mug never reached the figure - this line '
-        + 'puts it back.\n\n'
-        + 'Credits on goods you STILL HOLD are deliberately not counted here: they already cut '
-        + 'the cost basis of those items, so they reach profit on their own when you sell. '
-        + 'Counting both would be the same money twice.';
-      const mugVal = document.createElement('span');
-      mugVal.className = 'flipr-holding-meta';
-      mugVal.style.color = 'var(--flipr-pos, #6c6)';
-      mugVal.textContent = '+' + money(mugFromSales);
-      mugRow.appendChild(mugName);
-      mugRow.appendChild(mugVal);
-      summaryEl.appendChild(mugRow);
-
-      const netRow = document.createElement('div');
-      netRow.className = 'flipr-holding';
-      const netName = document.createElement('span');
-      netName.className = 'flipr-holding-name';
-      netName.textContent = 'Net incl. mugs';
-      // ONLY the sale-side credits. Adding mugFromLots here counted the same money
-      // TWICE: a credit on a lot you still hold has ALREADY cut that lot's cost basis, so it
-      // reaches profit again when you sell. Held-lot credits get their own line below instead.
-      const netTotal = shownRealized + mugFromSales;
-      const netVal = document.createElement('span');
-      netVal.className = 'flipr-holding-meta';
-      netVal.style.color = netTotal >= 0 ? 'var(--flipr-pos, #6c6)' : 'var(--flipr-neg, #e66)';
-      netVal.style.fontWeight = 'bold';
-      netVal.textContent = (netTotal >= 0 ? '+' : '') + money(netTotal);
-      netRow.appendChild(netName);
-      netRow.appendChild(netVal);
-      summaryEl.appendChild(netRow);
-
-      // Held-lot credits, reported but NOT summed. This is money already in your pocket
-      // whose benefit has not reached realized profit yet, because the goods it belongs
-      // to are still on the shelf. Showing it stops the (correct) smaller headline from
-      // looking like the mugs went missing.
-      if (mugFromLots > 0) {
-        const pendRow = document.createElement('div');
-        pendRow.className = 'flipr-holding';
-        const pendName = document.createElement('span');
-        pendName.className = 'flipr-holding-name';
-        pendName.textContent = 'Mug credits (unsold)';
-        pendName.title =
-          'Mugged money applied to goods you still hold. It has already reduced their cost '
-          + 'basis, so it turns into profit when those items sell. Not added above, because '
-          + 'that would count it twice.';
-        const pendVal = document.createElement('span');
-        pendVal.className = 'flipr-holding-meta';
-        pendVal.style.color = '#8a8';
-        pendVal.textContent = money(mugFromLots) + ' in basis';
-        pendRow.appendChild(pendName);
-        pendRow.appendChild(pendVal);
-        summaryEl.appendChild(pendRow);
-      }
-    }
-
     // Supporting context lines. `since` uses firstTs so it reads as a real window.
     // A hand-entered basis counts as a known cost here too, so the same sales that
     // joined the headline above move from the no-cost bucket into the known-cost one
@@ -7457,15 +7367,15 @@
     const q = salesQuery.trim().toLowerCase();
     const DOT = String.fromCharCode(0xB7);
     const POS = 'var(--flipr-pos, #6c6)', NEG = 'var(--flipr-neg, #e66)';
-    // Adjusted profit a row shows: flip profit + mug credit, and on a no-basis sale
-    // any hand-entered cost basis as proceeds - cost. Display-only: the frozen
+    // Adjusted profit a row shows: flip profit, and on a no-basis sale any
+    // hand-entered cost basis as proceeds - cost. Display-only: the frozen
     // lifetime totals never include it.
     const manualAdj = (r) => {
       if (r.matchedQty > 0) return 0;
       const c = Number(r.manualCost);
       return Number.isFinite(c) ? (Number(r.proceeds) || 0) - c : 0;
     };
-    const adj = (r) => r.profit + (Number(r.mugCredit) || 0) + manualAdj(r);
+    const adj = (r) => r.profit + manualAdj(r);
     const matches = salesData.recent.filter((r) => {
       if (q && !String(r.itemName || '').toLowerCase().includes(q)) return false;
       if (salesMarket !== 'all' && r.market !== salesMarket) return false;
@@ -7511,34 +7421,25 @@
       const metaSpan = document.createElement('span');
       metaSpan.className = 'flipr-holding-meta';
       let metaText;
-      // A mug credit assigned to this sale: a buy-mug on goods already sold has no
-      // lot left to attach to, so it rides on the sale row instead.
-      const saleMug = Number(rec.mugCredit) || 0;
       const noBasis = rec.matchedQty === 0;
       const manualCost = noBasis ? Number(rec.manualCost) : NaN;
       const hasManualCost = Number.isFinite(manualCost);
       const adjProfit = adj(rec);
-      metaSpan.style.cursor = 'pointer';
       if (noBasis) {
+        metaSpan.style.cursor = 'pointer';
         metaSpan.title = 'Click to set what this cost you';
         metaSpan.addEventListener('click', () => startManualCostEdit(metaSpan, rec));
-      } else {
-        metaSpan.title = (saleMug ? `Flip result ${money(rec.profit)}, mug credit ${money(saleMug)}.\n` : '')
-          + 'Click to set the mug you took off this seller, for a buy-mug whose goods are already sold.';
-        metaSpan.addEventListener('click', () => startSaleMugEdit(metaSpan, rec));
       }
       if (rec.matchedQty > 0) {
         const sign = adjProfit >= 0 ? '+' : '';
         metaSpan.style.color = adjProfit >= 0 ? POS : NEG;
         const partial = rec.matchedQty < rec.qty ? ` (${rec.matchedQty}/${rec.qty})` : '';
         metaText = `${sign}${money(adjProfit)}${partial}`
-          + (saleMug ? ` ${DOT} mug +${money(saleMug)}` : '')
           + formatStats(rec.stats);
       } else if (hasManualCost) {
         const sign = adjProfit >= 0 ? '+' : '';
         metaSpan.style.color = adjProfit >= 0 ? POS : NEG;
         metaText = `${sign}${money(adjProfit)} ${DOT} basis ${money(manualCost)}`
-          + (saleMug ? ` ${DOT} mug +${money(saleMug)}` : '')
           + formatStats(rec.stats);
       } else {
         metaText = `${money(rec.proceeds)} ${DOT} no basis`;
@@ -7667,7 +7568,7 @@
   //    (live-verified exact wording) - fires the moment the confirmation
   //    appears on the page, no waiting.
   // 2) API log poll (needs a key entered in Settings, below) - polls the
-  //    user's own /v2/user/log every 10s for "buy" entries under the
+  //    user's own /v2/user/log every 5s for "buy" entries under the
   //    "Item market"/"Bazaars" categories, reading each item's real cost
   //    straight from Torn. This is the reliable fallback if the DOM text
   //    ever changes, or a purchase happens somewhere the text scan misses.
@@ -7676,7 +7577,7 @@
   //
   // No key entered -> only the instant DOM-text path runs; the API poller
   // simply never starts. Every auto-logged purchase shows a toast with a
-  // 10-second Undo, so a wrong match is cheap to fix even with no manual
+  // 5-second Undo, so a wrong match is cheap to fix even with no manual
   // entry form to fall back on.
 
   // Dedupe model (rewritten in 1.2.0.37). The instant on-page (dom-text) scan is
@@ -7822,9 +7723,8 @@
         // The DOM scan that stored it had no uid; the API does. Back-fill it so a
         // future sale can still match this copy exactly (see annotateLotUid).
         annotateLotUid(itemName, unitCost, uid);
-        // Same for the seller: only the API entry has it, and a mug can't credit a lot without one.
-        const attributed = annotateLotSeller(itemName, unitCost, seller);
-        if (attributed) retryPendingMugs();
+        // Same for the seller: only the API entry carries it.
+        annotateLotSeller(itemName, unitCost, seller);
         return;
       }
       if (!importCutoffMs) pushTicket('api', fingerprint, boughtAt);
@@ -7979,7 +7879,7 @@
   // which must never run anywhere a seller name could appear in the sentence.
   function isShopPage() {
     const path = location.pathname;
-    if (/\/shops\.php/i.test(path)) return true;
+    if (/\/(shops|bigalgunshop)\.php/i.test(path)) return true;
     return /\/page\.php/i.test(path) && /sid=travel/i.test(location.search);
   }
 
@@ -8753,11 +8653,13 @@ yasukuni sword|65|70|49|54
     return Array.isArray(a) ? a.map(String) : [];
   }
   function isTradeProcessed(id) {
+    // Re-read each time: another tab may have recorded this trade since this one loaded.
+    processedTrades = [...new Set([...loadProcessedTrades(), ...processedTrades])];
     return processedTrades.includes(String(id));
   }
   function markTradeProcessed(id) {
     id = String(id);
-    if (processedTrades.includes(id)) return;
+    if (isTradeProcessed(id)) return;
     processedTrades.push(id);
     if (processedTrades.length > 500) processedTrades = processedTrades.slice(-500);
     writeJSON(PROCESSED_TRADES_KEY, processedTrades);
@@ -8895,9 +8797,9 @@ yasukuni sword|65|70|49|54
   // the two readings this returns the one CLOSER to now (for a just-completed trade
   // that is the right one). null when no readable stamp is on the page.
   function acceptedTimeMs(text) {
-    const m = text.match(/(\d{2}):(\d{2}):(\d{2})\s*-\s*(\d{2})\/(\d{2})\/(\d{2})[\s\S]{0,60}?the trade was accepted by/i);
+    const m = text.match(/(\d{2}):(\d{2}):(\d{2})\s*-\s*(\d{2})\/(\d{2})\/(\d{4}|\d{2})[\s\S]{0,60}?the trade was accepted by/i);
     if (!m) return null;
-    const HH = +m[1], MM = +m[2], SS = +m[3], dd = +m[4], mo = +m[5], y = 2000 + +m[6];
+    const HH = +m[1], MM = +m[2], SS = +m[3], dd = +m[4], mo = +m[5], y = m[6].length === 4 ? +m[6] : 2000 + +m[6];
     const now = Date.now();
     let best = null;
     for (const t of [new Date(y, mo - 1, dd, HH, MM, SS).getTime(), Date.UTC(y, mo - 1, dd, HH, MM, SS)]) {
@@ -9048,20 +8950,27 @@ yasukuni sword|65|70|49|54
     if (mine.money > 0 && mine.items.length === 0 && theirs.money === 0 && theirs.items.length === 1) {
       const it = theirs.items[0];
       const unitCost = mine.money / it.qty;
+      const lotsBefore = JSON.parse(JSON.stringify(lots));
       const lotEntry = addLot(it.name, it.qty, unitCost, `trade:${tradeId}`, null, null);
+      // Only a STORED lot counts as done: marking the trade first would lose it for
+      // good, and a retry would add it a second time from memory.
+      if (!lotEntry || !saveLots(lots)) {
+        lots = lotsBefore;
+        saveLots(lots);
+        recordTradeAttempt(tradeId, 'record-failed');
+        return;
+      }
       markTradeProcessed(tradeId);
       recordTradeAttempt(tradeId, 'recorded-buy', { item: it.name, qty: it.qty });
-      if (lotEntry) {
-        renderAll();
-        const verdict = judgeBuyPrice(it.name, breakeven(unitCost, currentFee()));
-        const warn = verdict && verdict.underwater
-          ? ` \u00B7 ABOVE your ${money(verdict.bench.unit)} sell price by ${money(-verdict.marginPerUnit)}/unit`
-          : '';
-        showToast(
-          `FLIPR logged trade buy: ${it.qty}\u00D7 ${it.name} @ ${money(unitCost)}${warn}`,
-          () => undoLotQty(lotEntry.id, it.qty)
-        );
-      }
+      renderAll();
+      const verdict = judgeBuyPrice(it.name, breakeven(unitCost, currentFee()));
+      const warn = verdict && verdict.underwater
+        ? ` \u00B7 ABOVE your ${money(verdict.bench.unit)} sell price by ${money(-verdict.marginPerUnit)}/unit`
+        : '';
+      showToast(
+        `FLIPR logged trade buy: ${it.qty}\u00D7 ${it.name} @ ${money(unitCost)}${warn}`,
+        () => undoLotQty(lotEntry.id, it.qty)
+      );
       return;
     }
 
@@ -9072,7 +8981,12 @@ yasukuni sword|65|70|49|54
       // booked against the copy that actually left: FIFO by name is only a guess
       // for unique weapons/armour, where each copy has its own cost.
       const prefer = it.stats ? (lot) => (lot.statsKey ?? null) === statsKeyOf(it.stats) : undefined;
-      recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds, null, prefer);
+      const rec = recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds, null, prefer);
+      if (!rec) {
+        // Not stored (recordSale put Holdings back): leave the trade unmarked.
+        recordTradeAttempt(tradeId, 'record-failed');
+        return;
+      }
       markTradeProcessed(tradeId);
       recordTradeAttempt(tradeId, 'recorded-sale', { item: it.name, qty: it.qty });
       renderAll();
@@ -9255,7 +9169,7 @@ yasukuni sword|65|70|49|54
       // If you ever need the raw number for a price input, strip the punctuation.
       const text = money(afterTax);
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text);
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
       } catch (err) {
         // clipboard API unavailable - the number is still shown for manual copy
       }
@@ -9654,272 +9568,6 @@ yasukuni sword|65|70|49|54
   }
 
   ////////////////////////////////////////////////////////////////////////////
-  ////  MUG CREDIT (buy-mug cost basis)
-  ////////////////////////////////////////////////////////////////////////////
-  //
-  // A buy-mug is buy -> mug -> resell. The mug is money taken straight back off
-  // the purchase, so it belongs in the cost basis: buy 2 at $4m, mug $400k, and
-  // those two cost $3.8m each, not $4m. Without this a mugged flip reports a
-  // loss it never made.
-  //
-  // Field names are PROBED, not assumed. Torn's log shape for a mug has not been
-  // confirmed here, and guessing at payload keys is the mistake that cost the
-  // earlier market-DOM work many releases. Every probe reports the
-  // key it matched, so one debug export turns this from a guess into a fact.
-
-  // Anything whose key mentions "mug" wins; the explicit list is a fallback for
-  // a payload that names the field something else entirely.
-  // CONFIRMED off a live log entry (2026-07-20): type 8155, title "Attack mug",
-  // category "Attacking", payload { defender: <numeric player id>,
-  // money_mugged: <amount>, energy_used, chain, anonymous }. The probes below
-  // are kept as a fallback in case Torn renames a field, but this id is the
-  // primary detector - the same rule SALE_LOG_TYPE_IDS already follows.
-  const MUG_LOG_TYPE_IDS = new Set([8155]);
-
-  const MUG_AMOUNT_FALLBACK_KEYS = ['money_mugged', 'mugged', 'stolen', 'money', 'amount', 'cash'];
-  const MUG_WHO_FALLBACK_KEYS = ['defender_id', 'defender', 'victim_id', 'victim', 'target_id', 'target', 'user_id'];
-
-  // Purchases and the mug that follows are minutes apart in practice. A day is
-  // generous enough to absorb a delayed poll while still refusing to credit a
-  // mug against a purchase from last week.
-  const MUG_MATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-  function extractMug(entry) {
-    const d = entry && entry.data ? entry.data : null;
-    if (!d || typeof d !== 'object') return null;
-
-    let amount = null;
-    let amountKey = null;
-    for (const [k, v] of Object.entries(d)) {
-      if (!/mug/i.test(k)) continue;
-      const n = Number(v);
-      if (Number.isFinite(n) && n > 0) {
-        amount = n;
-        amountKey = k;
-        break;
-      }
-    }
-    if (amount == null) {
-      for (const k of MUG_AMOUNT_FALLBACK_KEYS) {
-        const n = Number(d[k]);
-        if (Number.isFinite(n) && n > 0) {
-          amount = n;
-          amountKey = k;
-          break;
-        }
-      }
-    }
-    // A mug of zero is a real outcome (mug protection, or they banked first) but
-    // there is nothing to credit, so it is not an error and not a match.
-    if (amount == null) return null;
-
-    let who = null;
-    let whoKey = null;
-    for (const [k, v] of Object.entries(d)) {
-      if (!/defender|victim|target/i.test(k)) continue;
-      if (v != null && v !== '') {
-        who = v;
-        whoKey = k;
-        break;
-      }
-    }
-    if (who == null) {
-      for (const k of MUG_WHO_FALLBACK_KEYS) {
-        if (d[k] != null && d[k] !== '') {
-          who = d[k];
-          whoKey = k;
-          break;
-        }
-      }
-    }
-    if (who == null) return null;
-
-    return { amount, who: String(who), amountKey, whoKey };
-  }
-
-  ////  PENDING MUGS
-  //
-  // A mug is often seen BEFORE the purchase it belongs to is attributable: the
-  // page stores a purchase instantly with no seller, and the seller only arrives
-  // when the API poll catches up. With no queue that mug is discarded and the
-  // credit is lost for good, which is exactly what happened to a confirmed
-  // $916,075.
-  //
-  // So an unmatched mug is parked and retried whenever new seller information
-  // lands. Persisted, because the poll that sees the mug and the one that
-  // attributes the purchase can be separated by a page reload.
-
-  function loadPendingMugs() {
-    const p = readJSON(PENDING_MUGS_KEY, []);
-    return Array.isArray(p) ? p : [];
-  }
-
-  function savePendingMugs(rows) {
-    writeJSON(PENDING_MUGS_KEY, rows.slice(-PENDING_MUG_MAX));
-  }
-
-  // Re-attempts every parked mug. Called after a seller backfill, since that is
-  // the event that can turn an unmatchable mug into a matchable one.
-  function retryPendingMugs() {
-    const pending = loadPendingMugs();
-    if (!pending.length) return 0;
-    const stillPending = [];
-    let credited = 0;
-    for (const p of pending) {
-      // Dropped once older than the match window: past that point it cannot
-      // match anything by definition, so retrying forever just grows the list.
-      if (Date.now() - (p.ts || 0) > MUG_MATCH_WINDOW_MS) continue;
-      const lot = applyMugCredit({ amount: p.amount, who: p.who }, p.entryId, p.ts);
-      if (lot) credited++;
-      else stillPending.push(p);
-    }
-    if (credited || stillPending.length !== pending.length) {
-      savePendingMugs(stillPending);
-    }
-    if (credited) {
-      log('retried pending mugs, credited', credited);
-      renderAll();
-    }
-    return credited;
-  }
-
-  ////  REPAIR PASS
-  //
-  // Recovers mug credits the live poller can no longer reach.
-  //
-  // Mug entries are never marked processed, but the watermark advances past them
-  // regardless, so a mug seen before its purchase had a seller attached is gone
-  // for good: the poller only reads forward and will never fetch it again. Two
-  // confirmed credits ($916,075 and $4,081,033) were lost exactly this way.
-  //
-  // This re-reads a wide window and does only two things: attach sellers to
-  // purchases that lack them, then apply mug credits. It deliberately does NOT
-  // create lots, record sales, mark ids processed, or move the watermark, so it
-  // can be run repeatedly and is safe to run at any time. mugRefs makes the
-  // credits idempotent, so a second run cannot double-count.
-  const MUG_REPAIR_WINDOW_MS = 48 * 60 * 60 * 1000;
-
-  async function repairMugCredits(setStatus) {
-    const apiKey = getApiKey();
-    if (!apiKey) {
-      setStatus('No API key set.');
-      return;
-    }
-    setStatus('Reading the last 48 hours...');
-    const from = Math.floor((Date.now() - MUG_REPAIR_WINDOW_MS) / 1000);
-    let entries;
-    try {
-      ({ entries } = await fetchLogRange(apiKey, from, 0));
-    } catch (e) {
-      setStatus('Failed: ' + e.message);
-      return;
-    }
-
-    // Sellers FIRST, in one pass, so a mug later in the same list can match a
-    // purchase whose seller this pass has only just attached.
-    let attached = 0;
-    for (const entry of entries) {
-      const details = entry.details || {};
-      const category = String(details.category || '').toLowerCase();
-      const title = String(details.title || '').toLowerCase();
-      if (!PURCHASE_LOG_CATEGORIES.has(category) || !/buy|purchase/.test(title)) continue;
-      const seller = entry.data && entry.data.seller;
-      if (seller == null || seller === '') continue;
-      const items = Array.isArray(entry.data.items) ? entry.data.items : [];
-      const dataCostEach = Number(entry.data.cost_each);
-      const dataCostTotal = Number(entry.data.cost_total);
-      const totalQty = items.reduce((n, it) => n + (Number(it.qty) || 0), 0);
-      for (const item of items) {
-        const qty = Number(item.qty) || 0;
-        const unitCost = Number(
-          item.cost_each
-          ?? item.price
-          ?? (item.cost_total != null && qty ? item.cost_total / qty : undefined)
-          ?? (Number.isFinite(dataCostEach) ? dataCostEach : undefined)
-          ?? (Number.isFinite(dataCostTotal) && totalQty ? dataCostTotal / totalQty : NaN)
-        );
-        if (!qty || !Number.isFinite(unitCost)) continue;
-        if (annotateLotSeller(resolveItemName(item.id), unitCost, seller)) attached++;
-      }
-    }
-
-    // Then the mugs.
-    let credited = 0;
-    let unmatched = 0;
-    let total = 0;
-    for (const entry of entries) {
-      const details = entry.details || {};
-      const typeId = Number(details.id);
-      const title = String(details.title || '').toLowerCase();
-      if (!MUG_LOG_TYPE_IDS.has(typeId) && !/mug/.test(title)) continue;
-      const mug = extractMug(entry);
-      if (!mug) continue; // a zero mug: real outcome, nothing to credit
-      const ts = Number(entry.timestamp) ? Number(entry.timestamp) * 1000 : Date.now();
-      const lot = applyMugCredit(mug, entry.id, ts);
-      if (lot) {
-        credited++;
-        total += mug.amount;
-      } else {
-        unmatched++;
-      }
-    }
-
-    renderAll();
-    setStatus(
-      `Attached ${attached} seller${attached === 1 ? '' : 's'}. ` +
-      `Credited ${credited} mug${credited === 1 ? '' : 's'} worth ${money(total)}` +
-      (unmatched ? `, ${unmatched} unmatched (no purchase from that player in range).` : '.')
-    );
-  }
-
-  // Credits a mug against the most recent qualifying purchase from that seller.
-  // Most recent, because a buy-mug is mugged immediately after buying: if two
-  // purchases from one seller are open, the newer is the one that funded it.
-  function applyMugCredit(mug, entryId, mugTs) {
-    const who = String(mug.who).toLowerCase();
-    const ts = Number(mugTs) || Date.now();
-    // One mug credits ONE lot, ever. The per-lot check below only skips the lot that
-    // already has this entry, so every re-poll of the same mug (entries are re-read for
-    // 15 min) used to credit the NEXT same-seller lot too.
-    const already = lots.find((l) => Array.isArray(l.mugRefs) && l.mugRefs.includes(entryId));
-    if (already) return already;
-    const candidates = lots.filter((l) => {
-      // qty is deliberately NOT checked. The credit attaches to the purchase,
-      // which happened whether or not the goods have since been sold. Requiring
-      // stock on hand meant a buy-mug you had already flipped could never be
-      // credited, which is precisely how a $4,081,033 mug on two sold Donator
-      // Packs left a $888,890 'loss' on the books.
-      if (l.seller == null) return false;
-      if (String(l.seller).toLowerCase() !== who) return false;
-      // Idempotent: the same log entry can never discount a lot twice, however
-      // many times it is re-polled or however many tabs are open.
-      if (Array.isArray(l.mugRefs) && l.mugRefs.includes(entryId)) return false;
-      const age = ts - (l.ts || 0);
-      return age >= 0 && age <= MUG_MATCH_WINDOW_MS;
-    });
-    if (!candidates.length) return null;
-    candidates.sort((a, b) => (b.ts || 0) - (a.ts || 0));
-    const lot = candidates[0];
-    lot.mugCredit = (lot.mugCredit || 0) + mug.amount;
-    if (!Array.isArray(lot.mugRefs)) lot.mugRefs = [];
-    lot.mugRefs.push(entryId);
-    saveLots(lots);
-    log('mug credited', mug.amount, 'to', lot.itemName, 'from', lot.seller);
-    return lot;
-  }
-
-  // Why an unmatched mug could not be credited, for the pending row / debug
-  // export. Snapshot at park time: a seller attributed later makes it stale, but
-  // it still says whether the purchase was even known then.
-  function mugMissReason(mug, ts) {
-    const who = String(mug.who || '').toLowerCase();
-    const fromSeller = lots.filter((l) => l.seller != null && String(l.seller).toLowerCase() === who);
-    if (!fromSeller.length) return 'no-lot-from-seller';
-    const inWindow = fromSeller.some((l) => { const age = ts - (l.ts || 0); return age >= 0 && age <= MUG_MATCH_WINDOW_MS; });
-    return inWindow ? 'match-refused' : 'outside-window';
-  }
-
-  ////////////////////////////////////////////////////////////////////////////
   ////  LOGGED ITEM USE (a used drug/booster leaves Holdings with no proceeds)
   ////////////////////////////////////////////////////////////////////////////
   // Ported from the private build's inventory watch - the deduction half only.
@@ -10002,14 +9650,22 @@ yasukuni sword|65|70|49|54
     const key = normalize(itemName);
     const untracked = Number(snap.untracked[key]) || 0;
     let left = qty;
+    let snapSaved = false;
     if (untracked > 0) {
       const take = Math.min(left, untracked);
       snap.untracked[key] = untracked - take;
-      saveInventorySnapshot(snap);
+      snapSaved = saveInventorySnapshot(snap);
       left -= take;
     }
-    if (left <= 0) return null;
-    return takeHoldingAsUsed(itemName, left, tsMs);
+    if (left <= 0) return true; // all from stock outside Holdings: handled, not a failure
+    const rec = takeHoldingAsUsed(itemName, left, tsMs);
+    // The Holdings take failed: put the untracked units back, or the retry would
+    // spend them again and this use would vanish.
+    if (!rec && snapSaved) {
+      snap.untracked[key] = untracked;
+      saveInventorySnapshot(snap);
+    }
+    return rec;
   }
 
   function takeHoldingAsUsed(itemName, qty, tsMs) {
@@ -10029,7 +9685,7 @@ yasukuni sword|65|70|49|54
     }
     if (!snap.length) return null;
     lots = lots.filter((l) => l.qty > 0);
-    const cost = snap.reduce((n, l) => n + Math.max(0, l.qty * l.unitCost - (l.mugCredit || 0)), 0);
+    const cost = snap.reduce((n, l) => n + l.qty * l.unitCost, 0);
     const rec = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       ts: Number(tsMs) || Date.now(), itemName, statsKey: snap[0].statsKey ?? null,
@@ -10139,6 +9795,23 @@ yasukuni sword|65|70|49|54
   // Whether processLogEntries will claim this entry's log id. Mirrors the claim sites in
   // the loop below (sale, museum, purchase) WITHOUT side effects, so the whole batch's
   // ids can be claimed and saved before any record is written. Keep the two in step.
+  function reloadLedgers() {
+    lots = loadLots();
+    salesData = loadSales();
+    pointsLots = loadPointsStats();
+    sellBench = loadSellBench();
+    disposals = loadDisposals();
+  }
+  // Only when storage really changed: reloading replaces the row objects the panel's
+  // buttons hold, so every reload has to be followed by a redraw.
+  let ledgerSig = null;
+  function reloadLedgersIfChanged() {
+    const sig = [STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, DISPOSALS_KEY, SELL_BENCH_KEY].map((k) => Store.get(k, '')).join('\u0001');
+    if (sig === ledgerSig) return;
+    ledgerSig = sig;
+    reloadLedgers();
+    renderAll();
+  }
   function logEntryWillBeClaimed(entry) {
     const details = entry.details || {};
     const category = String(details.category || '').toLowerCase();
@@ -10147,6 +9820,7 @@ yasukuni sword|65|70|49|54
     if (SALE_LOG_TYPE_IDS.has(typeId)) return true;
     if (typeId === MUSEUM_EXCHANGE_LOG_TYPE_ID) return true;
     if (FLAT_SHOP_LOG_TYPE_IDS.has(typeId)) return true;
+    if (isLogUseEntry(entry)) return true;
     return PURCHASE_LOG_CATEGORIES.has(category) && /buy|purchase/.test(title);
   }
 
@@ -10192,10 +9866,14 @@ yasukuni sword|65|70|49|54
     // open tab reload it 300 times. All of this runs synchronously, so nothing can read
     // storage between an entry's lot write and the batch save.
     const processedThisBatch = new Set();
+    // The raw stored ledgers as they were before the entry now being recorded, so a
+    // failed write can undo that one entry and nothing recorded ahead of it.
+    let entryBefore = [];
     logBatchActive = true;
     logBatchSaveFailed = false;
     try {
     for (const entry of sorted) {
+      if (logBatchSaveFailed) break;
       maxTimestamp = Math.max(maxTimestamp, entry.timestamp);
       if (importCutoffMs) importEntryTsMs = (Number(entry.timestamp) || 0) * 1000;
 
@@ -10214,6 +9892,8 @@ yasukuni sword|65|70|49|54
         if (claimedThisBatch.has(k)) {
           if (processedThisBatch.has(k)) continue;
           processedThisBatch.add(k);
+          entryBefore = [STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, DISPOSALS_KEY, SELL_BENCH_KEY, PENDING_TICKETS_KEY]
+            .map((key) => [key, Store.get(key, null)]);
         } else if (isLogIdProcessed(entryId)) {
           continue;
         }
@@ -10283,10 +9963,15 @@ yasukuni sword|65|70|49|54
         if (hasEntryId) markLogIdProcessed(entryId);
         if (importCutoffMs) { Diag.bump('logUseSkippedImport'); continue; }
         const uses = parseLogUse(entry);
+        let applied = 0;
         for (const u of uses) {
           const rec = Diag.guard('applyLogUse', () => applyLogUse(u.name, u.qty, (Number(entry.timestamp) || 0) * 1000));
-          if (rec) { matchedCount++; Diag.bump('logUseApplied'); }
+          if (rec) { applied++; matchedCount++; Diag.bump('logUseApplied'); }
         }
+        // Nothing was deducted: hand the id back so a later poll retries it.
+        // After a PARTIAL success it stays claimed - a retry would deduct the
+        // succeeded items a second time.
+        if (!applied && hasEntryId) unmarkLogIdProcessed(entryId);
         continue;
       }
 
@@ -10294,31 +9979,6 @@ yasukuni sword|65|70|49|54
       // sample used "Item market buy", but a Bazaar purchase's exact title
       // has never been observed live, so this stays deliberately broad.
       if (!isFlatShopType && (!PURCHASE_LOG_CATEGORIES.has(category) || !/buy|purchase/.test(title))) {
-        // Buy-mug: money taken back off a seller you just bought from lowers that lot's cost.
-        if (MUG_LOG_TYPE_IDS.has(typeId) || /mug/.test(title)) {
-          const mug = extractMug(entry);
-          if (mug) {
-            // Now, not the entry time: a lot logged in this same batch is stamped now too,
-            // and the match needs the mug to be no older than the purchase.
-            const mugTs = Date.now();
-            const applied = applyMugCredit(mug, entryId, mugTs);
-            if (applied) Diag.bump('mugCredited');
-            else {
-              // Park it: the purchase may not have its seller yet (on-page buys store none).
-              // Bumped once per MUG, not once per poll: the log re-reads the same entry for
-              // 15 minutes, so counting every attempt made 624 mean "624 mugs" when it only
-              // meant "624 sightings" (a real export had 624 parks and 0 credits).
-              const pending = loadPendingMugs();
-              if (!pending.some((p) => p.entryId === entryId)) {
-                pending.push({ entryId, amount: mug.amount, who: mug.who, ts: mugTs, why: mugMissReason(mug, mugTs) });
-                savePendingMugs(pending);
-                Diag.bump('mugParked');
-              } else {
-                Diag.bump('mugParkSeen');
-              }
-            }
-          }
-        }
         if (skipped.length < 20) skipped.push({ title: details.title, category: details.category, typeId });
         log('log entry skipped (not a purchase)', details.title, details.category);
         continue;
@@ -10457,7 +10117,13 @@ yasukuni sword|65|70|49|54
     // in-memory state is dropped for the storage copies so a retry cannot double-count.
     if (logBatchSaveFailed) {
       logBatchSaveFailed = false;
+      // Entries before the failing one are stored: they stay claimed.
+      const stored = new Set([...processedThisBatch].slice(0, -1));
+      for (const [key, raw] of entryBefore) {
+        try { if (raw == null) Store.del(key); else if (Store.get(key, null) !== raw) Store.set(key, raw); } catch (e) { log('batch restore failed', key, e); }
+      }
       for (const id of claimedThisBatch) {
+        if (stored.has(id)) continue;
         const at = processedLogIds.indexOf(id);
         if (at >= 0) processedLogIds.splice(at, 1);
         processedLogIdSet.delete(id);
@@ -10466,8 +10132,7 @@ yasukuni sword|65|70|49|54
       // The claims reached storage before the record failed; write the rollback back too,
       // or a page reload would load them again and the paused entry would never retry.
       saveProcessedLogIds(processedLogIds);
-      lots = loadLots();
-      salesData = loadSales();
+      reloadLedgers();
       setLogStatus("Paused: can't save (storage full)");
       return { matchedCount: 0, skipped: [], paused: true };
     }
@@ -10539,7 +10204,7 @@ yasukuni sword|65|70|49|54
       let oldest = Infinity;
       let added = 0;
       for (const e of got) {
-        const k = String(e && e.id);
+        const k = e && e.id != null ? String(e.id) : JSON.stringify(e); // id-less rows must not collide
         if (!seen.has(k)) { seen.add(k); all.push(e); added++; }
         const t = Number(e && e.timestamp);
         if (t < oldest) oldest = t;
@@ -10695,7 +10360,8 @@ yasukuni sword|65|70|49|54
   // force: a user-asked check (Scan now, key just saved) - skips the lease.
   async function pollLog(force) {
     const apiKey = getApiKey();
-    if (!apiKey || logPollFatalError || document.hidden) return;
+    if (logPollFatalError) return 'the API key was rejected';
+    if (!apiKey || document.hidden) return;
     if (!force && Date.now() < pollBackoffUntil) return;
     // Lease before the in-flight check, so a long catch-up poll keeps renewing it
     // and another tab doesn't start a second catch-up in parallel.
@@ -10739,13 +10405,14 @@ yasukuni sword|65|70|49|54
       // logged and recorded is skipped here instead of double-counted.
       processedLogIds = loadProcessedLogIds();
       processedLogIdSet = new Set(processedLogIds);
+      reloadLedgersIfChanged(); // record on top of what that tab stored, not over it
       const { matchedCount, skipped, paused } = processLogEntries(entries);
       if (paused) {
         // Nothing was recorded because the id ledger could not be saved. Leave the
         // status message processLogEntries set ("Paused: can't save...") and do not
         // mark the poll successful, so the next tick does a full re-fetch and retries.
         lastPollDebug = { at: new Date().toISOString(), since, fetchedCount: entries.length, matchedCount: 0, skipped: [], error: 'paused: storage full' };
-        return;
+        return 'paused: storage full';
       }
       lastPollOkSec = pollStartSec;
       pollFailStreak = 0;
@@ -10787,6 +10454,7 @@ yasukuni sword|65|70|49|54
         if (pollFailStreak === 1) Diag.error('pollLog', e);
         setLogStatus(`Error: ${e.message}`);
       }
+      return e.message;
     } finally {
       logPollInFlight = false;
     }
@@ -11281,7 +10949,7 @@ yasukuni sword|65|70|49|54
   // ---- Item Market (fetch cache + tile matching) --------------------------
   function mqPushCache(items) {
     const seen = new Set(mqCache.map((i) => i.listingID));
-    for (const it of items) if (it && !seen.has(it.listingID)) mqCache.push(it);
+    for (const it of items) if (it && !seen.has(it.listingID)) { seen.add(it.listingID); mqCache.push(it); }
     if (mqCache.length > MQ_CACHE_MAX) mqCache.splice(0, mqCache.length - MQ_CACHE_MAX);
   }
 
@@ -11757,7 +11425,12 @@ yasukuni sword|65|70|49|54
     if (mqStarted) return;
     mqStarted = true;
     try { mqInstallFetchHook(); } catch (e) { /* only the Item Market cache fallback needs it */ }
-    new MutationObserver(() => mqSchedule())
+    // Every page: drop the grid stylesheet once off the Item Market, and do no work
+    // while the overlay is switched off.
+    new MutationObserver(() => {
+      if (!isItemMarketPage()) { const gs = document.getElementById('flipr-mq-grid'); if (gs) gs.remove(); }
+      if (settings.marketQuality) mqSchedule();
+    })
       .observe(document.body || document.documentElement, { childList: true, subtree: true });
     window.addEventListener('hashchange', mqSchedule);
     window.addEventListener('popstate', mqSchedule);
