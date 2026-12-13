@@ -1,0 +1,17 @@
+{
+  "schema": "cnp.units/1",
+  "unitSize": 12,
+  "units": [
+    {
+      "id": "U001",
+      "dir": ".",
+      "files": [
+        "flipr.user.js"
+      ],
+      "lines": 11776,
+      "risk": 6,
+      "tests": [],
+      "order": 1
+    }
+  ]
+}

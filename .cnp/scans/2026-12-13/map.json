@@ -1,0 +1,27 @@
+{
+  "schema": "cnp.map/1",
+  "repo": "C:\\Users\\dell\\Desktop\\!. Torn Scripts\\flipr-public",
+  "commit": "2514dd1e02bc30e3127c2c4e6c8820545b9ced74",
+  "scope": ".",
+  "since": null,
+  "created": "2026-12-13T20:55:11.458Z",
+  "totals": {
+    "files": 1,
+    "lines": 11776,
+    "units": 1,
+    "testFiles": 0
+  },
+  "manifests": [],
+  "files": [
+    {
+      "path": "flipr.user.js",
+      "lines": 11776,
+      "bytes": 634032,
+      "test": false,
+      "risk": 6,
+      "reasons": [
+        "admin"
+      ]
+    }
+  ]
+}
