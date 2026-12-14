@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.16
+// @version      2.56.17
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.16';
+  const SCRIPT_VERSION = '2.56.17';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -10907,14 +10907,18 @@ yasukuni sword|65|70|49|54
     // Old entries must not move the live watermark (it would widen the next poll).
     logState = prevLogState;
     saveLogState(logState);
-    // Put the imported ids FIRST in the FIFO ledger so they are evicted before any
-    // live id (they can never be re-fetched: the live poll only looks forward).
     const fresh = processedLogIds.filter((id) => !before.has(id));
-    let ledger = fresh.concat(idsBefore);
-    if (ledger.length > PROCESSED_LOG_IDS_MAX) ledger = ledger.slice(ledger.length - PROCESSED_LOG_IDS_MAX);
-    processedLogIds = ledger;
-    processedLogIdSet = new Set(ledger);
-    saveProcessedLogIds(ledger);
+    // A forced re-read keeps the order processLogEntries left (imported ids newest): put
+    // first, a full ledger trimmed them all off and the next press booked them again.
+    if (!force) {
+      // First run only: imported ids go FIRST in the FIFO ledger, so they are evicted before
+      // live ones.
+      let ledger = fresh.concat(idsBefore);
+      if (ledger.length > PROCESSED_LOG_IDS_MAX) ledger = ledger.slice(ledger.length - PROCESSED_LOG_IDS_MAX);
+      processedLogIds = ledger;
+      processedLogIdSet = new Set(ledger);
+      saveProcessedLogIds(ledger);
+    }
     const sales = (Number(salesData.totals.salesCount) || 0) - salesBefore;
     if (force) {
       // Keep the normal run's done/pinned window untouched; record this run alongside it.
