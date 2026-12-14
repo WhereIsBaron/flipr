@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.15
+// @version      2.56.16
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.15';
+  const SCRIPT_VERSION = '2.56.16';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1039,8 +1039,10 @@
   // decremented when you sell them. See the POINTS TRACKER section
   // below for why points are tracked separately from lots/Holdings.
   function loadPointsStats() {
+    return normalizePoints(readJSON(POINTS_STATS_KEY, []));
+  }
+  function normalizePoints(parsed) {
     try {
-      const parsed = readJSON(POINTS_STATS_KEY, []);
       if (Array.isArray(parsed)) {
         return parsed.filter((p) => p && p.qty > 0 && p.unitCost >= 0);
       }
@@ -1180,6 +1182,9 @@
       adj.profit += p - c;
       adj.proceeds += p;
       adj.qty += Number(r.qty) || 0;
+      const folded = salesData.folded || (salesData.folded = {});
+      folded[r.id] = { ts: r.ts, itemName: r.itemName, qty: Number(r.qty) || 0, proceeds: p, manualCost: c };
+      for (const id of Object.keys(folded).slice(0, -200)) delete folded[id];
     }
   }
   function emptySalesTotals() {
@@ -1198,39 +1203,43 @@
   }
   function loadSales() {
     try {
-      const parsed = readJSON(SALES_KEY, {});
-      const totals = Object.assign(emptySalesTotals(), parsed && parsed.totals);
-      const recent = Array.isArray(parsed && parsed.recent) ? parsed.recent : [];
-      // Permanent per-day profit ledger, keyed YYYY-MM-DD. Unlike
-      // `recent` it is NEVER trimmed, so day-by-day history survives past the 200-row
-      // cap. On first load (no `daily` yet) seed it from whatever recent rows we still
-      // have so existing testers see history immediately; from then on recordSale
-      // maintains it and the recent cap stops mattering.
-      let daily = (parsed && parsed.daily && typeof parsed.daily === 'object' && !Array.isArray(parsed.daily)) ? parsed.daily : null;
-      if (!daily) {
-        daily = {};
-        for (const r of recent) {
-          const dk = dayKeyOf(r.ts);
-          let d = daily[dk];
-          if (!d) { d = emptyDayBucket(); daily[dk] = d; }
-          d.profit += Number(r.profit) || 0;
-          d.proceeds += Number(r.proceeds) || 0;
-          d.cost += Number(r.matchedCost) || 0;
-          d.fee += Number(r.fee) || 0;
-          d.count += 1;
-        }
-      }
-      const items = (parsed && parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items))
-        ? parsed.items
-        : seedItemLedger(recent);
-      const out = { totals, recent, daily, items };
-      // Rows trimmed from `recent` park their hand-typed cost basis here
-      // (foldDroppedSales); dropping it on load lost it at every page reload.
-      if (parsed && parsed.manualAdj && typeof parsed.manualAdj === 'object' && !Array.isArray(parsed.manualAdj)) out.manualAdj = parsed.manualAdj;
-      return out;
+      return normalizeSales(readJSON(SALES_KEY, {}));
     } catch (e) {
       return { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     }
+  }
+  function normalizeSales(parsed) {
+    const totals = Object.assign(emptySalesTotals(), parsed && parsed.totals);
+    const recent = Array.isArray(parsed && parsed.recent) ? parsed.recent : [];
+    // Permanent per-day profit ledger, keyed YYYY-MM-DD. Unlike
+    // `recent` it is NEVER trimmed, so day-by-day history survives past the 200-row
+    // cap. On first load (no `daily` yet) seed it from whatever recent rows we still
+    // have so existing testers see history immediately; from then on recordSale
+    // maintains it and the recent cap stops mattering.
+    let daily = (parsed && parsed.daily && typeof parsed.daily === 'object' && !Array.isArray(parsed.daily)) ? parsed.daily : null;
+    if (!daily) {
+      daily = {};
+      for (const r of recent) {
+        const dk = dayKeyOf(r.ts);
+        let d = daily[dk];
+        if (!d) { d = emptyDayBucket(); daily[dk] = d; }
+        d.profit += Number(r.profit) || 0;
+        d.proceeds += Number(r.proceeds) || 0;
+        d.cost += Number(r.matchedCost) || 0;
+        d.fee += Number(r.fee) || 0;
+        d.count += 1;
+      }
+    }
+    const items = (parsed && parsed.items && typeof parsed.items === 'object' && !Array.isArray(parsed.items))
+      ? parsed.items
+      : seedItemLedger(recent);
+    const out = { totals, recent, daily, items };
+    // Rows trimmed from `recent` park their hand-typed cost basis here
+    // (foldDroppedSales); dropping it on load lost it at every page reload.
+    if (parsed && parsed.manualAdj && typeof parsed.manualAdj === 'object' && !Array.isArray(parsed.manualAdj)) out.manualAdj = parsed.manualAdj;
+    // Which hand-costed rows are in manualAdj, so sync can fold each only once.
+    if (parsed && parsed.folded && typeof parsed.folded === 'object' && !Array.isArray(parsed.folded)) out.folded = parsed.folded;
+    return out;
   }
   function saveSales(data) {
     return noteBatchSave(writeJSON(SALES_KEY, data));
@@ -1256,6 +1265,9 @@
   // push/consume does a load-modify-save. See the AUTO-DETECT dedup section for how
   // the two sides reconcile the instant on-page scan against the (laggy) API poll.
   function loadTickets() {
+    return normalizeTickets(readJSON(PENDING_TICKETS_KEY, {}));
+  }
+  function normalizeTickets(parsed) {
     const norm = (o) => {
       const out = {};
       if (o && typeof o === 'object' && !Array.isArray(o)) {
@@ -1265,7 +1277,6 @@
       }
       return out;
     };
-    const parsed = readJSON(PENDING_TICKETS_KEY, {});
     return { dom: norm(parsed && parsed.dom), api: norm(parsed && parsed.api) };
   }
 
@@ -1609,7 +1620,9 @@
     const r = await cloudRequest('GET', cloudDocUrl(uid), { Authorization: 'Bearer ' + t });
     if (r.status === 404) return null;
     if (r.status !== 200) throw new Error('cloud read failed (' + r.status + ')');
-    const fields = (JSON.parse(r.text || '{}').fields) || {};
+    const doc = JSON.parse(r.text || '{}');
+    const fields = doc.fields || {};
+    const updateTime = doc.updateTime; // kept as the raw string: it has nanoseconds
     if (!fields.data) return null;
     const updatedAt = fields.updatedAt ? Number(cloudFromFs(fields.updatedAt)) : 0;
     const data = cloudFromFs(fields.data) || {};
@@ -1620,26 +1633,33 @@
       if (!(n > 0)) throw new Error('cloud snapshot is incomplete (bad manifest)');
       const br = await cloudRequest('POST', cloudBatchGetUrl(),
         { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
-        JSON.stringify({ documents: Array.from({ length: n }, (_, i) => cloudChunkPath(uid, i)) }));
+        JSON.stringify({ documents: [cloudDocPath(uid), ...Array.from({ length: n }, (_, i) => cloudChunkPath(uid, i))] }));
       if (br.status !== 200) throw new Error('cloud read failed (' + br.status + ')');
-      const docs = JSON.parse(br.text || '[]');
+      // batchGet answers in any order.
+      const docs = new Map(JSON.parse(br.text || '[]').filter((d) => d && d.found).map((d) => [d.found.name, d.found]));
+      const head = docs.get(cloudDocPath(uid));
+      // Another device wrote between the two reads: the chunks are not this manifest's.
+      if (!head || head.updateTime !== updateTime) throw new Error('cloud snapshot changed while reading');
       const parts = [];
       for (let i = 0; i < n; i++) {
-        const f = docs[i] && docs[i].found && docs[i].found.fields;
+        const found = docs.get(cloudChunkPath(uid, i));
+        const f = found && found.fields;
         // Never return a partial snapshot: the caller could adopt it, or push its
         // own data over a good one.
         if (!f || !f.data) throw new Error(`cloud snapshot is incomplete (chunk ${i + 1} of ${n} missing)`);
         parts.push(cloudFromFs(f.data));
       }
       cloudKnownChunks = n;
-      return { data: JSON.parse(parts.join('')), updatedAt };
+      return { data: JSON.parse(parts.join('')), updatedAt, updateTime };
     }
     // Original one-document format (a map of storage key -> string), still written
     // for small snapshots so older FLIPR versions keep reading it.
     cloudKnownChunks = 0;
-    return { data, updatedAt };
+    return { data, updatedAt, updateTime };
   }
-  async function cloudFsSet(uid, snap, updatedAt, forceSingle) {
+  // precondition: { updateTime } or { exists: false }. A rejected write throws with .conflict.
+  // Returns the written document's updateTime.
+  async function cloudFsSet(uid, snap, updatedAt, forceSingle, precondition) {
     const t = await cloudEnsureToken();
     const playerId = String((cloudLoadAuth() || {}).playerId || '');
     const text = JSON.stringify(snap);
@@ -1683,6 +1703,8 @@
     }
     // `update` with no updateMask = full overwrite + create-if-absent (commit
     // semantics), and every write in one commit applies atomically.
+    const main = writes.findIndex((w) => w.update && w.update.name === cloudDocPath(uid));
+    if (precondition) writes[main].currentDocument = precondition;
     const body = JSON.stringify({ writes });
     if (body.length > CLOUD_MAX_REQUEST_CHARS) {
       try {
@@ -1698,13 +1720,18 @@
       // separate deploy). Fall back to the original single document: it works up
       // to 1 MiB and fails with a clear reason above it, exactly as before.
       cloudKnownChunks = 0;
-      return cloudFsSet(uid, snap, updatedAt, true);
+      return cloudFsSet(uid, snap, updatedAt, true, precondition);
     }
     if (r.status !== 200) {
       const why = cloudErrorDetail(r.text);
-      throw new Error('cloud write failed (' + r.status + ')' + (why ? ': ' + why : '') + ' [' + cloudKb(body.length) + ']');
+      const err = new Error('cloud write failed (' + r.status + ')' + (why ? ': ' + why : '') + ' [' + cloudKb(body.length) + ']');
+      err.conflict = !!precondition && /"status"\s*:\s*"(FAILED_PRECONDITION|ALREADY_EXISTS|ABORTED|NOT_FOUND)"/.test(r.text || '');
+      throw err;
     }
     cloudKnownChunks = n;
+    let res = {};
+    try { res = JSON.parse(r.text || '{}'); } catch (e) { /* no token: the next sync reads first */ }
+    return (res.writeResults && res.writeResults[main] && res.writeResults[main].updateTime) || res.commitTime;
   }
   async function cloudFsDelete(uid) {
     // Chunks are separate documents: read the manifest first so none are orphaned.
@@ -1755,6 +1782,451 @@
     if (r.status !== 200) throw new Error('debug delete failed (' + r.status + ')');
   }
 
+  // ---- Three-way cloud merge (DESIGN-cloud-merge.md). Not wired in yet. ----
+  // Pure: strings in, strings out, in cloudBuildSnapshot()'s shape. `base` is
+  // cloudMergeBase() of the last cloud content this device already contains.
+  // result = cloud + (local - base).
+  function mergeHash(v) {
+    const str = JSON.stringify(v);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193);
+    return h >>> 0;
+  }
+  function mergeParse(snap, key) {
+    let raw;
+    try { raw = JSON.parse(snap[key]); } catch (e) { return undefined; }
+    if (key === SALES_KEY) return normalizeSales(raw);
+    if (key === SELL_BENCH_KEY) return normalizeSellBench(raw);
+    if (key === POINTS_STATS_KEY) return normalizePoints(raw);
+    if (key === PENDING_TICKETS_KEY) return normalizeTickets(raw);
+    if (key === STORAGE_KEY) return Array.isArray(raw) ? foldLots(raw) : [];
+    if ([DISPOSALS_KEY, PROCESSED_LOG_IDS_KEY, PROCESSED_TRADES_KEY].includes(key)) return Array.isArray(raw) ? raw : [];
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+  // Device-local, never synced. The base is what the last sync left; the journal
+  // lists events recorded since, so one the cloud also recorded is counted once.
+  const CLOUD_BASE_KEY = 'flipr_sync_base_v1';
+  const SYNC_JOURNAL_KEY = 'flipr_sync_journal_v1';
+  let journalBuf = null; // the journal while a log batch runs: written once, at its end
+  const journalRead = () => journalBuf || readJSON(SYNC_JOURNAL_KEY, []);
+  // Without a base the next sync is newest-wins, which is safe where a partial journal is not.
+  function cloudDropBase() {
+    journalBuf = null;
+    Store.del(CLOUD_BASE_KEY);
+    Store.del(SYNC_JOURNAL_KEY);
+  }
+  function journalFlush(journal) {
+    if (journal.length > 300 || !writeJSON(SYNC_JOURNAL_KEY, journal, false)) cloudDropBase();
+  }
+  function journalWrite(journal) {
+    if (logBatchActive) journalBuf = journal;
+    else journalFlush(journal);
+  }
+  // keep: entries to keep when the batch failed part way, undefined = all.
+  function journalEndBatch(keep) {
+    const journal = journalBuf;
+    journalBuf = null;
+    if (journal && Store.get(CLOUD_BASE_KEY, null)) journalFlush(keep === undefined ? journal : journal.slice(0, keep));
+  }
+  function journalEvent(ev) {
+    if (!Store.get(CLOUD_BASE_KEY, null)) return; // never synced: nothing to merge against
+    const journal = journalRead();
+    journal.push(ev);
+    journalWrite(journal);
+  }
+  // The log poll claimed a buy the page already stored: give its journal entry the log id.
+  function journalPairLog(fp, at, key) {
+    const journal = journalRead();
+    const ev = journal.find((e) => e.t === 'buy' && !e.key && e.fp === fp && Math.abs(e.at - at) <= TICKET_MATCH_MS);
+    if (!ev) return;
+    ev.key = key;
+    journalWrite(journal);
+  }
+  // Remember on the lot (it syncs) which log entries it holds: the other device's evidence.
+  function stampLog(row, key) {
+    if (row && key) row.logs = [...new Set([...(row.logs || []), key])].slice(-30);
+  }
+  // What a record path took from lots (by id) or points (by rounded unit cost).
+  function lotsTaken(before, after, idOf) {
+    const left = new Map();
+    for (const r of after) left.set(idOf(r), (left.get(idOf(r)) || 0) + r.qty);
+    const out = {};
+    for (const r of before) out[idOf(r)] = (out[idOf(r)] || 0) + r.qty;
+    for (const id of Object.keys(out)) {
+      out[id] -= left.get(id) || left.get(Number(id)) || 0;
+      if (!out[id]) delete out[id];
+    }
+    return out;
+  }
+  function dropEventFromLedgers(sales, row, sell) {
+    const keep = salesData;
+    salesData = sales;
+    try { unbookSale(row); } finally { salesData = keep; }
+    sales.recent.splice(sales.recent.indexOf(row), 1);
+    const k = normalize(row.itemName);
+    const b = sell && row.market !== 'points' && row.market !== 'shop' && sell.items[k];
+    if (!b) return;
+    b.qty -= row.qty;
+    b.proceeds -= row.proceeds;
+    if (!(b.qty > 0)) delete sell.items[k];
+  }
+  // An event both sides recorded is one the base should already hold: move it
+  // there (buys, consumption) or take this device's copy out (rows, tickets).
+  // Mutates its arguments. Returns true if anything matched.
+  function applyJournal(base, local, cloud, journal) {
+    const moved = {}; // this device's lot id -> the cloud's id for the same buy
+    let hit = false;
+    const takeTicket = (snap, side, fp, at, known) => {
+      const times = ((snap[PENDING_TICKETS_KEY] || {})[side] || {})[fp] || [];
+      let best = -1;
+      for (let i = 0; i < times.length; i++) {
+        const d = Math.abs(times[i] - at);
+        if (d <= TICKET_MATCH_MS && !(known || []).includes(times[i]) && (best < 0 || d < Math.abs(times[best] - at))) best = i;
+      }
+      if (best < 0) return false;
+      times.splice(best, 1);
+      return true;
+    };
+    const consume = (ev) => {
+      for (const [id, q] of Object.entries(ev.lots || {})) {
+        const was = base.lots[moved[id] || id];
+        if (was) base.lots[moved[id] || id] = [was[0], was[1] - q, was[2]];
+      }
+      for (const [cost, q] of Object.entries(ev.pts || {})) base.points[cost] = (base.points[cost] || 0) - q;
+    };
+    const order = [...journal].sort((a, b) => (a.t === 'buy' ? 0 : 1) - (b.t === 'buy' ? 0 : 1));
+    for (const ev of order) {
+      if (ev.t === 'buy') {
+        const rows = cloud[ev.pt != null ? POINTS_STATS_KEY : STORAGE_KEY] || [];
+        const same = (r) => (ev.pt != null ? Math.round(r.unitCost) === ev.pt
+          : normalize(r.itemName) === ev.name && Math.round(r.unitCost) === ev.cost && (r.statsKey ?? null) === ev.statsKey);
+        let theirs = ev.key ? rows.find((r) => (r.logs || []).includes(ev.key) && same(r)) : null;
+        const opposite = ev.kind === 'dom' ? 'api' : 'dom';
+        const ticket = ev.kind !== 'trade' && takeTicket(cloud, opposite, ev.fp, ev.at, (base.tickets[opposite] || {})[ev.fp]);
+        if (!theirs && !ticket) continue;
+        hit = ev.done = true;
+        if (ev.kind !== 'trade') { // leftovers would swallow a later real buy at this price
+          takeTicket(local, ev.kind, ev.fp, ev.at);
+          takeTicket(cloud, ev.kind, ev.fp, ev.at);
+        }
+        if (ev.pt != null) { base.points[ev.pt] = (base.points[ev.pt] || 0) + ev.q; continue; }
+        const lots = local[STORAGE_KEY] || [];
+        const find = (id) => lots.find((l) => String(l.id) === String(id));
+        const drop = (row) => lots.splice(lots.indexOf(row), 1);
+        const id = moved[ev.lot] || ev.lot;
+        const was = base.lots[id];
+        if (was) { base.lots[id] = [was[0], was[1] + ev.q, was[2]]; continue; }
+        theirs = theirs || rows.find((r) => same(r) && !base.lots[r.id]) || rows.find(same);
+        let mine = find(id);
+        if (!theirs) { // the cloud has already sold it all
+          if (mine && !((mine.qty -= ev.q) > 0)) drop(mine);
+          continue;
+        }
+        const keep = find(theirs.id);
+        if (mine && keep && mine !== keep) {
+          keep.qty += mine.qty;
+          keep.uids = [...new Set([...(keep.uids || []), ...(mine.uids || [])])];
+          drop(mine);
+        } else if (mine) mine.id = theirs.id;
+        moved[ev.lot] = theirs.id;
+        mine = find(theirs.id);
+        if (mine) { // the on-page copy has no seller or uid; the log one does
+          mine.seller = theirs.seller = mine.seller ?? theirs.seller ?? null;
+          mine.uids = theirs.uids = [...new Set([...(mine.uids || []), ...(theirs.uids || [])])];
+        }
+        const now = base.lots[theirs.id];
+        base.lots[theirs.id] = now ? [now[0], now[1] + ev.q, now[2]] : [mergeLotHash(theirs), ev.q, []];
+      } else if (ev.t === 'sale') {
+        const row = ((cloud[SALES_KEY] || {}).recent || []).find((r) => r.logId === ev.key);
+        if (!row) continue;
+        hit = ev.done = true;
+        const sales = local[SALES_KEY];
+        // shortcut: a row already trimmed past the 200-row cap is not unbooked.
+        const mine = sales && sales.recent.find((r) => r.id === ev.row);
+        if (mine) dropEventFromLedgers(sales, mine, local[SELL_BENCH_KEY]);
+        consume(ev);
+      } else if (ev.t === 'use') {
+        if (!(cloud[DISPOSALS_KEY] || []).some((d) => d.logId === ev.key && normalize(d.itemName) === ev.name)) continue;
+        hit = ev.done = true;
+        const mine = local[DISPOSALS_KEY] || [];
+        const at = mine.findIndex((d) => d.id === ev.disp);
+        if (at >= 0) mine.splice(at, 1);
+        consume(ev);
+      }
+    }
+    for (const ev of journal) {
+      if (ev.done || !ev.lots) continue;
+      ev.lots = Object.fromEntries(Object.entries(ev.lots).map(([id, q]) => [moved[id] || id, q]));
+    }
+    return hit;
+  }
+  // A hand-costed row both devices trimmed from Recent Sales since the base is
+  // folded into both ledgers: count one of those folds as already synced.
+  function foldTwice(base, local, cloud) {
+    const l = (local[SALES_KEY] || {}).folded || {}, c = (cloud[SALES_KEY] || {}).folded || {};
+    let hit = false;
+    for (const id of Object.keys(l)) {
+      if (!c[id] || (base.folded || {})[id]) continue;
+      hit = true;
+      const r = l[id];
+      foldManualBasisInto(r, base.nums.daily, base.nums.items);
+      const adj = base.nums.manualAdj;
+      adj.profit = (adj.profit || 0) + r.proceeds - r.manualCost;
+      adj.proceeds = (adj.proceeds || 0) + r.proceeds;
+      adj.qty = (adj.qty || 0) + r.qty;
+    }
+    return hit;
+  }
+  // Base and journal move together: a matched event left behind would be applied twice.
+  function cloudSaveBase(snap, keep, at, uid) {
+    const base = Object.assign(cloudMergeBase(snap), { at, uid, chunks: cloudKnownChunks });
+    if (!writeJSON(CLOUD_BASE_KEY, base, false) || !writeJSON(SYNC_JOURNAL_KEY, keep || [], false)) cloudDropBase();
+  }
+  // A cloud copy from a build without the merge: what it lacks means nothing, so
+  // keep everything here and only add what is new there.
+  function mergeAdditions(base, local, cloud, key) {
+    if (key === SALES_KEY) {
+      const out = JSON.parse(JSON.stringify(local));
+      const have = new Set(out.recent.map(mergeRowId)), logs = new Set(out.recent.map((r) => r.logId).filter(Boolean));
+      for (const r of cloud.recent) {
+        const id = mergeRowId(r);
+        if (have.has(id) || base.rows[id] !== undefined || logs.has(r.logId)) continue;
+        mergeBookRow(out, r);
+      }
+      return out;
+    }
+    if (key === SELL_BENCH_KEY) {
+      const items = Object.assign({}, local.items);
+      for (const k of Object.keys(cloud.items)) if (!items[k] && !base.sell[k]) items[k] = cloud.items[k];
+      return Object.assign({}, local, { items });
+    }
+    const idOf = key === POINTS_STATS_KEY ? (r) => String(Math.round(r.unitCost)) : mergeRowId;
+    const was = key === POINTS_STATS_KEY ? base.points : key === STORAGE_KEY ? base.lots : base.disposals;
+    const theirs = new Map(cloud.map((r) => [idOf(r), r]));
+    const have = new Set(local.map(idOf));
+    const out = local.slice();
+    for (const [id, r] of theirs) if (!have.has(id) && was[id] === undefined) out.push(r);
+    return out;
+  }
+  // recordSale's bookkeeping for a row that already exists.
+  function mergeBookRow(sales, r) {
+    const qty = Number(r.qty) || 0, m = Number(r.matchedQty) || 0, unit = qty > 0 ? r.proceeds / qty : 0;
+    const t = sales.totals;
+    t.realizedProfit += r.profit; t.matchedProceeds += unit * m; t.matchedCost += r.matchedCost; t.matchedQty += m;
+    t.untrackedProceeds += unit * (qty - m); t.untrackedQty += qty - m; t.feePaid += r.fee; t.salesCount += 1;
+    t.firstTs = t.firstTs === null ? r.ts : Math.min(t.firstTs, r.ts);
+    t.lastTs = t.lastTs === null ? r.ts : Math.max(t.lastTs, r.ts);
+    const dk = dayKeyOf(r.ts);
+    const day = sales.daily[dk] || (sales.daily[dk] = emptyDayBucket());
+    day.profit += r.profit; day.proceeds += r.proceeds; day.cost += r.matchedCost; day.fee += r.fee; day.count += 1;
+    bookItemSale(sales.items, r, 1);
+    sales.recent.push(r);
+  }
+  // Union of two lists, except that what either side removed since the base stays removed.
+  function mergeSet(base, local, cloud) {
+    const b = new Set(base || []), l = new Set(local || []), c = new Set(cloud || []);
+    return [...new Set([...c, ...l])].filter((x) => !b.has(x) || (l.has(x) && c.has(x)));
+  }
+  const mergeRowId = (r) => String(r.id != null ? r.id : mergeHash(r));
+  // FIFO id lists, newest last. Fill the cap from both newest ends in turn, so
+  // neither device's recent ids are cut to make room for the other's old ones.
+  function mergeIds(local, cloud, cap) {
+    const c = cloud.map(String).reverse(), l = local.map(String).reverse();
+    const seen = new Set();
+    for (let i = 0; i < Math.max(c.length, l.length) && seen.size < cap; i++) {
+      if (i < c.length) seen.add(c[i]);
+      if (i < l.length) seen.add(l[i]);
+    }
+    return [...seen].slice(0, cap).reverse();
+  }
+  function mergeRows(base, local, cloud) {
+    const l = new Map(local.map((r) => [mergeRowId(r), r]));
+    const c = new Map(cloud.map((r) => [mergeRowId(r), r]));
+    const out = [];
+    for (const id of new Set([...c.keys(), ...l.keys()])) {
+      const mine = l.get(id), theirs = c.get(id), was = base[id];
+      if (was === undefined) out.push(theirs || mine);
+      else if (mine && theirs) out.push(mergeHash(mine) !== was ? mine : theirs);
+    }
+    return out.sort((x, y) => (Number(x.ts) || 0) - (Number(y.ts) || 0));
+  }
+  // qty and uids change on every sale, so they merge on their own and don't mark a row edited.
+  const mergeLotHash = (lot) => mergeHash(Object.assign({}, lot, { qty: 0, uids: 0, logs: 0 }));
+  function mergeLots(base, local, cloud) {
+    const l = new Map(local.map((x) => [mergeRowId(x), x]));
+    const c = new Map(cloud.map((x) => [mergeRowId(x), x]));
+    const out = [];
+    for (const id of new Set([...c.keys(), ...l.keys()])) {
+      const mine = l.get(id), theirs = c.get(id), was = base[id];
+      if (!was) { out.push(theirs || mine); continue; }
+      const qty = (Number(theirs && theirs.qty) || 0) + (Number(mine && mine.qty) || 0) - was[1];
+      if (!(qty > 0)) continue;
+      const row = Object.assign({}, mine && (!theirs || mergeLotHash(mine) !== was[0]) ? mine : theirs, { qty });
+      // A side that dropped the lot entirely says nothing about individual copies.
+      if (mine && theirs) row.uids = mergeSet(was[2], mine.uids, theirs.uids);
+      const logs = mergeSet([], mine && mine.logs, theirs && theirs.logs);
+      if (logs.length) row.logs = logs.slice(-30);
+      out.push(row);
+    }
+    return out;
+  }
+  // Points lots have no id: they are one bucket per rounded unit cost.
+  function mergePoints(base, local, cloud) {
+    const bucket = (rows) => {
+      const m = new Map();
+      for (const p of rows) {
+        const k = Math.round(p.unitCost);
+        const got = m.get(k);
+        if (got) { got.qty += p.qty; if (p.logs) got.logs = mergeSet([], got.logs, p.logs); }
+        else m.set(k, Object.assign({}, p));
+      }
+      return m;
+    };
+    const l = bucket(local), c = bucket(cloud);
+    const out = [];
+    for (const k of new Set([...c.keys(), ...l.keys()])) {
+      const mine = l.get(k), theirs = c.get(k);
+      const qty = (theirs ? theirs.qty : 0) + (mine ? mine.qty : 0) - (base[k] || 0);
+      if (!(qty > 0)) continue;
+      const row = Object.assign({}, theirs || mine, { qty });
+      const logs = mergeSet([], mine && mine.logs, theirs && theirs.logs);
+      if (logs.length) row.logs = logs.slice(-30);
+      out.push(row);
+    }
+    return out;
+  }
+  // Frozen accumulators: add this device's change since the base onto the cloud's number.
+  function mergeNums(base, local, cloud, key) {
+    if (key === 'firstTs' || key === 'lastTs') {
+      const ts = [local, cloud].filter((v) => v != null);
+      return ts.length ? (key === 'firstTs' ? Math.min(...ts) : Math.max(...ts)) : null;
+    }
+    const some = local !== undefined ? local : cloud;
+    if (some && typeof some === 'object') {
+      const out = {};
+      for (const k of new Set([...Object.keys(cloud || {}), ...Object.keys(local || {})])) {
+        out[k] = mergeNums(base && base[k], local && local[k], cloud && cloud[k], k);
+      }
+      return out;
+    }
+    if (typeof some === 'number') return (Number(cloud) || 0) + (Number(local) || 0) - (Number(base) || 0);
+    return local !== undefined && (local !== base || cloud === undefined) ? local : cloud;
+  }
+  function mergeSales(base, local, cloud) {
+    const nums = (x) => ({ totals: x.totals, daily: x.daily, items: x.items, manualAdj: x.manualAdj || {} });
+    const out = mergeNums(base.nums, nums(local), nums(cloud));
+    out.totals.salesCount = Math.max(0, out.totals.salesCount || 0);
+    for (const group of [out.daily, out.items]) {
+      for (const k of Object.keys(group)) if (!(group[k].count > 0)) delete group[k];
+    }
+    if (!Object.keys(out.manualAdj).length) delete out.manualAdj;
+    const folded = Object.assign({}, cloud.folded, local.folded);
+    if (Object.keys(folded).length) out.folded = folded;
+    return Object.assign(out, { recent: mergeRows(base.rows, local.recent, cloud.recent) });
+  }
+  function mergeSell(base, local, cloud) {
+    const items = mergeNums(base.items, local.items, cloud.items);
+    for (const k of Object.keys(items)) if (!(items[k].qty > 0)) delete items[k];
+    return { seeded: local.seeded || cloud.seeded, items };
+  }
+  // Compact on purpose (PDA storage is small): hashes, quantities and the running sums.
+  function cloudMergeBase(snap) {
+    const get = (k) => (typeof snap[k] === 'string' ? mergeParse(snap, k) : undefined);
+    const byId = (rows, fn) => Object.fromEntries((rows || []).map((r) => [mergeRowId(r), fn(r)]));
+    const sales = get(SALES_KEY) || normalizeSales({});
+    const points = {};
+    for (const p of get(POINTS_STATS_KEY) || []) points[Math.round(p.unitCost)] = (points[Math.round(p.unitCost)] || 0) + p.qty;
+    const h = {};
+    for (const k of Object.keys(snap)) {
+      const v = get(k);
+      if (v !== undefined) h[k] = mergeHash(v);
+    }
+    return {
+      v: 1,
+      h,
+      lots: byId(get(STORAGE_KEY), (l) => [mergeLotHash(l), Number(l.qty) || 0, l.uids || []]),
+      points,
+      rows: byId(sales.recent, mergeHash),
+      folded: Object.fromEntries(Object.keys(sales.folded || {}).map((id) => [id, 1])),
+      nums: { totals: sales.totals, daily: sales.daily, items: sales.items, manualAdj: sales.manualAdj || {} },
+      disposals: byId(get(DISPOSALS_KEY), mergeHash),
+      sell: (get(SELL_BENCH_KEY) || normalizeSellBench(null)).items,
+      tickets: get(PENDING_TICKETS_KEY) || normalizeTickets(null),
+      settings: get(SETTINGS_KEY) || {},
+    };
+  }
+  function cloudMergeSnapshots(base, local, cloud, journal, oldCloud) {
+    const out = {};
+    base = JSON.parse(JSON.stringify(base));
+    const parse = (snap) => {
+      const m = {};
+      for (const k of Object.keys(snap)) if (typeof snap[k] === 'string') m[k] = mergeParse(snap, k);
+      return m;
+    };
+    const mine = parse(local), theirs = parse(cloud);
+    const matched = applyJournal(base, mine, theirs, journal || []);
+    const changed = foldTwice(base, mine, theirs) || matched;
+    if (changed) {
+      const write = (snap, m) => {
+        const copy = Object.assign({}, snap);
+        for (const k of Object.keys(m)) if (m[k] !== undefined) copy[k] = JSON.stringify(m[k]);
+        return copy;
+      };
+      local = write(local, mine);
+      cloud = write(cloud, theirs);
+    }
+    const whole = [STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, DISPOSALS_KEY, SELL_BENCH_KEY, PENDING_TICKETS_KEY];
+    for (const k of new Set([...Object.keys(cloud), ...Object.keys(local)])) {
+      if (k === DIAG_KEY) { if (local[k] !== undefined) out[k] = local[k]; continue; }
+      const l = typeof local[k] === 'string' ? mergeParse(local, k) : undefined;
+      const c = typeof cloud[k] === 'string' ? mergeParse(cloud, k) : undefined;
+      // A key one side doesn't have says nothing: never read it as "deleted".
+      if (l === undefined || c === undefined) { out[k] = l !== undefined ? local[k] : cloud[k]; continue; }
+      // Exact when only one side moved: no float drift from adding and subtracting.
+      if (whole.includes(k)) {
+        const lh = mergeHash(l), ch = mergeHash(c);
+        // After a journal match the base has moved, so only "both equal" is safe.
+        if (lh === ch || (!changed && ch === base.h[k])) { out[k] = local[k]; continue; }
+        if (!changed && !oldCloud && lh === base.h[k]) { out[k] = cloud[k]; continue; }
+      }
+      let m;
+      if (oldCloud && k !== PENDING_TICKETS_KEY && whole.includes(k)) m = mergeAdditions(base, l, c, k);
+      else if (k === STORAGE_KEY) m = mergeLots(base.lots, l, c);
+      else if (k === SALES_KEY) m = mergeSales(base, l, c);
+      else if (k === POINTS_STATS_KEY) m = mergePoints(base.points, l, c);
+      else if (k === DISPOSALS_KEY) m = mergeRows(base.disposals, l, c);
+      else if (k === SELL_BENCH_KEY) m = mergeSell({ items: base.sell }, l, c);
+      else if (k === PENDING_TICKETS_KEY) {
+        m = {};
+        for (const side of ['dom', 'api']) {
+          m[side] = {};
+          for (const f of new Set([...Object.keys(c[side]), ...Object.keys(l[side])])) {
+            const at = mergeSet(base.tickets[side][f], l[side][f], c[side][f]).sort((x, y) => x - y);
+            if (at.length) m[side][f] = at;
+          }
+        }
+      } else if (k === PROCESSED_LOG_IDS_KEY || k === PROCESSED_TRADES_KEY) {
+        m = mergeIds(l, c, k === PROCESSED_LOG_IDS_KEY ? PROCESSED_LOG_IDS_MAX : 500);
+      } else if (k === LOG_STATE_KEY) {
+        m = { lastTimestamp: Math.max(Number(l.lastTimestamp) || 0, Number(c.lastTimestamp) || 0) };
+      } else if (k === BACKFILL_KEY) {
+        m = Object.assign({}, c.done && !l.done ? c : l);
+        const attempts = Math.max(Number(l.attempts) || 0, Number(c.attempts) || 0);
+        if (attempts) m.attempts = attempts;
+      } else if (k === SETTINGS_KEY) {
+        m = {};
+        for (const f of new Set([...Object.keys(c), ...Object.keys(l)])) {
+          const changed = JSON.stringify(l[f]) !== JSON.stringify(base.settings[f]);
+          m[f] = CLOUD_DEVICE_LOCAL_SETTINGS.includes(f) || changed || c[f] === undefined ? l[f] : c[f];
+        }
+      } else {
+        m = l; // a key this version does not know how to merge
+      }
+      out[k] = JSON.stringify(m);
+    }
+    return out;
+  }
+
   function cloudBuildSnapshot() {
     const snap = {};
     for (const k of CLOUD_SYNC_KEYS) {
@@ -1803,36 +2275,140 @@
     try { renderAll(); } catch (e) { /* panel may not exist yet */ }
   }
 
-  async function cloudPush() {
-    const a = cloudLoadAuth(); if (!a) return;
-    const now = Date.now();
-    await cloudFsSet(a.uid, cloudBuildSnapshot(), now);
-    cloudSaveMeta({ ...cloudLoadMeta(), dataModifiedAt: now, lastSyncAt: now });
+  const SYNC_MARK = 'flipr_sync'; // { v, id }, inside the data: old builds ignore it
+  const SYNC_BACKUP_KEY = 'flipr_sync_backup_v1';
+  const CLOUD_SYNC_TRIES = 3;
+  function syncBase(uid) {
+    const base = readJSON(CLOUD_BASE_KEY, null);
+    if (base && base.uid && base.uid !== uid) { cloudDropBase(); return null; }
+    return base;
   }
-  async function cloudPull() {
-    const a = cloudLoadAuth(); if (!a) return;
-    const cloud = await cloudFsGet(a.uid);
-    const localAt = Number(cloudLoadMeta().dataModifiedAt || 0);
-    if (cloud && cloud.updatedAt > localAt) {
-      cloudApplySnapshot(cloud.data);
-      cloudSaveMeta({ dataModifiedAt: cloud.updatedAt, lastSyncAt: Date.now() });
-    } else {
-      await cloudPush();
+  // Takes a cloud copy into local storage. Synchronous, so no record can slip in
+  // between reading local storage and writing it. Returns true if it adopted the
+  // cloud copy whole (first sync with a newer cloud).
+  function cloudTakeIn(uid, cloud) {
+    const meta = cloudLoadMeta();
+    let mark = null;
+    try { mark = JSON.parse(cloud.data[SYNC_MARK]); } catch (e) { /* written by an older build */ }
+    // A push that "failed" but reached the server: that copy is already in here.
+    if (mark && meta.tried && mark.id === meta.tried.id) {
+      cloudSaveBase(cloud.data, journalRead().slice(meta.tried.n), cloud.updateTime, uid);
+      delete meta.tried;
+      cloudSaveMeta(meta);
     }
+    const base = syncBase(uid);
+    if (!base) { // first sync: newest wins, as before
+      if (!(cloud.updatedAt > Number(meta.dataModifiedAt || 0))) return false;
+      const theirs = Object.assign({}, cloud.data);
+      for (const k of Object.keys(meta.force || {})) delete theirs[k];
+      cloudApplySnapshot(theirs);
+      cloudSaveBase(cloud.data, [], cloud.updateTime, uid);
+      cloudSaveMeta({ ...cloudLoadMeta(), dataModifiedAt: cloud.updatedAt, lastSyncAt: Date.now() });
+      return true;
+    }
+    if (base.at && base.at === cloud.updateTime) return false; // nothing new there
+    if (Store.get(SYNC_BACKUP_KEY, null) === null) { // one copy from before the first merge
+      writeJSON(SYNC_BACKUP_KEY, { lots: Store.get(STORAGE_KEY, ''), sales: Store.get(SALES_KEY, ''), at: Date.now() }, false);
+    }
+    const theirs = Object.assign({}, cloud.data);
+    delete theirs[SYNC_MARK];
+    const journal = journalRead();
+    const local = cloudBuildSnapshot();
+    const merged = cloudMergeSnapshots(base, local, theirs, journal, !mark);
+    for (const k of Object.keys(meta.force || {})) if (local[k] !== undefined) merged[k] = local[k];
+    try { cloudApplySnapshot(merged); } catch (e) { cloudDropBase(); throw e; }
+    cloudSaveBase(theirs, journal.filter((ev) => !ev.done), cloud.updateTime, uid);
+    return false;
+  }
+  // One sync. push = local data changed: write straight over the version the base
+  // came from, and only read if the server says the cloud has moved.
+  async function cloudSyncNow(push) {
+    const a = cloudLoadAuth(); if (!a) return;
+    let pending = cloudPendingSettings;
+    cloudPendingSettings = null;
+    for (let tries = 0; ; tries++) {
+      const meta = cloudLoadMeta();
+      const base = syncBase(a.uid);
+      let cloud, token;
+      if (push && !tries && base && base.at && !meta.replace && !meta.tried) {
+        token = { updateTime: base.at };
+        cloudKnownChunks = base.chunks || 0;
+      } else {
+        const seen = Store.get(CLOUD_BASE_KEY, null);
+        cloud = await cloudFsGet(a.uid);
+        if (!cloudEnabled()) return; // turned off meanwhile
+        if (Store.get(CLOUD_BASE_KEY, null) !== seen && tries < CLOUD_SYNC_TRIES) continue; // another tab synced
+        token = cloud ? (cloud.updateTime ? { updateTime: cloud.updateTime } : undefined) : { exists: false };
+        // meta.replace (reset, a clear): overwrite the cloud, never merge it back in.
+        if (cloud && !meta.replace && cloudTakeIn(a.uid, cloud)) {
+          if (!pending && !meta.force) return;
+          if (pending) {
+            settings = { ...loadSettings(), ...pending };
+            Store.set(SETTINGS_KEY, JSON.stringify(settings));
+          }
+        }
+      }
+      const snap = cloudBuildSnapshot();
+      if (cloud && !meta.replace && Object.keys(snap).every((k) => snap[k] === cloud.data[k])) {
+        cloudSaveBase(snap, [], cloud.updateTime, a.uid);
+        const idle = { ...cloudLoadMeta(), lastSyncAt: Date.now() };
+        delete idle.tried;
+        delete idle.force;
+        cloudSaveMeta(idle);
+        return;
+      }
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const n = journalRead().length;
+      const now = Date.now();
+      const baseBefore = Store.get(CLOUD_BASE_KEY, null);
+      cloudSaveMeta({ ...cloudLoadMeta(), tried: { id, n } });
+      let at;
+      try {
+        at = await cloudFsSet(a.uid, { ...snap, [SYNC_MARK]: JSON.stringify({ v: 2, id }) }, now, false, token);
+      } catch (e) {
+        if (e.conflict && tries < CLOUD_SYNC_TRIES) continue;
+        throw e;
+      }
+      // Events recorded while the write was in flight stay journalled.
+      if (Store.get(CLOUD_BASE_KEY, null) === baseBefore) cloudSaveBase(snap, journalRead().slice(n), at, a.uid);
+      const after = cloudLoadMeta();
+      const next = { ...after, dataModifiedAt: now, lastSyncAt: now };
+      delete next.tried;
+      // else: cleared again mid-write
+      if (after.replace === meta.replace) delete next.replace;
+      if (JSON.stringify(after.force) === JSON.stringify(meta.force)) delete next.force;
+      cloudSaveMeta(next);
+      return;
+    }
+  }
+  // One sync at a time in this tab.
+  let cloudQueue = Promise.resolve();
+  function cloudSync(push) {
+    const run = cloudQueue.then(() => cloudSyncNow(push));
+    cloudQueue = run.catch(() => {});
+    return run;
+  }
+  // A clear: a delta would let another device's rows survive it, so these keys
+  // are taken from this device at the next sync. Everything else still merges.
+  function cloudForceReplace(keys) {
+    if (!cloudEnabled() || !cloudSignedIn()) return;
+    const meta = cloudLoadMeta();
+    const force = { ...meta.force };
+    for (const k of keys) force[k] = Date.now() + Math.random();
+    cloudSaveMeta({ ...meta, force });
   }
   function cloudPushSoon() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
     if (cloudPushTimer) clearTimeout(cloudPushTimer);
     cloudPushTimer = setTimeout(() => {
-      const run = cloudPendingSettings ? cloudSettingsReconcile() : cloudPush();
-      run.catch((e) => log('cloud push failed', e));
+      cloudSync(true).catch((e) => log('cloud push failed', e));
     }, CLOUD_PUSH_DEBOUNCE_MS);
   }
   // The hook every saver calls. Stamps this device's data as freshly changed (so
   // newest-wins favors it) and schedules a debounced push.
   // `settingsKeys` is set only by saveSettings: a settings change is not proof the
   // lots/sales copy here is newer than the cloud's, so it must NOT stamp. It is
-  // parked and pushed by cloudSettingsReconcile, which adopts a newer snapshot first.
+  // parked, and re-applied if the sync adopts a newer cloud copy whole.
   let cloudPendingSettings = null;
   function cloudTouchImpl(settingsKeys) {
     if (!cloudEnabled() || !cloudSignedIn()) return;
@@ -1844,25 +2420,6 @@
     }
     const m = cloudLoadMeta(); m.dataModifiedAt = Date.now(); cloudSaveMeta(m);
     cloudPushSoon();
-  }
-  // Pushes a settings edit without letting this device's stale lots/sales win over a
-  // newer cloud snapshot that has not been pulled yet: adopt the snapshot first (it
-  // keeps device-local settings), re-apply the edit the user just made, then push.
-  async function cloudSettingsReconcile() {
-    const pending = cloudPendingSettings;
-    cloudPendingSettings = null;
-    if (!pending) return;
-    const a = cloudLoadAuth();
-    if (!a) return;
-    const cloud = await cloudFsGet(a.uid);
-    const localAt = Number(cloudLoadMeta().dataModifiedAt || 0);
-    if (cloud && cloud.updatedAt > localAt) {
-      cloudApplySnapshot(cloud.data);
-      cloudSaveMeta({ ...cloudLoadMeta(), dataModifiedAt: cloud.updatedAt, lastSyncAt: Date.now() });
-    }
-    settings = { ...loadSettings(), ...pending };
-    Store.set(SETTINGS_KEY, JSON.stringify(settings));
-    await cloudPush();
   }
   // Min gap between automatic cloud reconciles on the PDA (see cloudInitFromLoad).
   const CLOUD_PULL_MIN_INTERVAL_MS = 3 * 60 * 1000;
@@ -1881,13 +2438,13 @@
       const lastSync = Number(cloudLoadMeta().lastSyncAt || 0);
       if (lastSync && (Date.now() - lastSync) < CLOUD_PULL_MIN_INTERVAL_MS) return;
     }
-    cloudPull().catch((e) => log('cloud pull failed', e));
+    cloudSync().catch((e) => log('cloud pull failed', e));
   }
   // Forced reconcile for the "Scan now" button - ignores the throttle and the
   // manual-mode skip above (the whole point of the tap is to sync now).
   function cloudPullNow() {
     if (!cloudEnabled() || !cloudSignedIn() || !cloudAvailable()) return Promise.resolve();
-    return cloudPull().catch((e) => log('cloud pull failed', e));
+    return cloudSync().catch((e) => log('cloud pull failed', e));
   }
   async function cloudEnable() {
     const apiKey = getApiKey();
@@ -1897,15 +2454,17 @@
       if (!cloudSignedIn()) await cloudSignIn(apiKey);
       setCloudEnabled(true);
       const a = cloudLoadAuth();
+      cloudDropBase(); // a base from before sync was turned off says nothing now
       const cloud = await cloudFsGet(a.uid);
       // First enable: if a snapshot already exists (set up on another device),
       // adopt it rather than clobbering it with this device's state. Otherwise
-      // this device seeds the cloud. Ongoing syncs then use newest-wins.
+      // this device seeds the cloud. Ongoing syncs then merge.
       if (cloud && cloud.data && Object.keys(cloud.data).length) {
         cloudApplySnapshot(cloud.data);
+        cloudSaveBase(cloud.data, [], cloud.updateTime, a.uid);
         cloudSaveMeta({ dataModifiedAt: cloud.updatedAt, lastSyncAt: Date.now() });
       } else {
-        await cloudPush();
+        await cloudSync();
       }
     } catch (e) {
       setCloudEnabled(false); // roll back so a failed enable leaves sync genuinely off
@@ -1927,6 +2486,7 @@
     setCloudEnabled(false);
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
     cloudSaveAuth(null); cloudIdToken = null; cloudIdTokenExpiry = 0; cloudSaveMeta({});
+    cloudDropBase();
   }
   // Used by "Reset all data" when sync is on: overwrite the cloud copy with the
   // cleared data so the user's other devices adopt it. Only deleting the copy let
@@ -1935,10 +2495,9 @@
     const a = cloudLoadAuth(); if (!a) return;
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
     try { await debugFsDelete(a.uid); } catch (e) { log('debug wipe failed', e); }
-    cloudSaveMeta({ dataModifiedAt: Date.now(), lastSyncAt: Date.now() });
-    // Read first so the overwrite also removes every old chunk document.
-    try { await cloudFsGet(a.uid); } catch (e) { log('cloud wipe read failed', e); }
-    try { await cloudPush(); } catch (e) { log('cloud wipe failed', e); }
+    cloudSaveMeta({ dataModifiedAt: Date.now(), lastSyncAt: Date.now(), replace: Date.now() });
+    cloudDropBase();
+    try { await cloudSync(); } catch (e) { log('cloud wipe failed', e); }
   }
 
   const CloudSync = {
@@ -1993,7 +2552,7 @@
   // match the EXACT copy it came from (see consumeLotsForSale). Kept as a `uids`
   // ARRAY because a lot can hold several merged copies; only real uids are
   // tracked, so stackables (uid null or 0) just carry an empty list.
-  function addLot(itemName, qty, unitCost, source, stats, uid, seller, atMs) {
+  function addLot(itemName, qty, unitCost, source, stats, uid, seller, atMs, logKey) {
     itemName = String(itemName || '').trim();
     qty = Number(qty);
     unitCost = Number(unitCost);
@@ -2016,6 +2575,7 @@
     );
     if (existing) {
       existing.qty += qty;
+      stampLog(existing, logKey);
       if (uid != null) {
         if (!Array.isArray(existing.uids)) existing.uids = [];
         // A uid is one physical copy: never store it in two lots (cloud sync from
@@ -2046,6 +2606,7 @@
       // the instant DOM path, which never sees one.
       seller: sellerKey,
     };
+    stampLog(lotEntry, logKey);
     lots.push(lotEntry);
     saveLots(lots);
     return lotEntry;
@@ -2339,6 +2900,7 @@
     const removeIds = new Set();
     let totalQty = 0;
     let totalCost = 0;
+    const taken = {};
     for (const group of byItem.values()) {
       group.sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0)); // oldest first (FIFO)
       let need = sets;
@@ -2354,6 +2916,7 @@
         // lot we only partially consumed and left in Holdings.
         copy.id = `mx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         snapshot.push(copy);
+        taken[lot.id] = take;
         totalQty += take;
         totalCost += take * unitCost;
         if (take >= have) removeIds.add(lot.id);
@@ -2395,9 +2958,14 @@
       auto: true,
       pointsAdded,
     };
+    if (entry && entry.id != null) rec.logId = String(entry.id);
     disposals.push(rec);
     saveDisposals();
     saveLots(lots);
+    if (rec.logId) {
+      journalEvent({ t: 'use', key: rec.logId, name: normalize(rec.itemName), disp: rec.id, lots: taken,
+        pts: pointsAdded ? { [Math.round(pointsAdded.unitCost)]: -points } : {} });
+    }
     Diag.bump('museumMoved');
     renderAll();
     const label = points > 0
@@ -2720,16 +3288,15 @@
   // apply here. See logPurchaseIfNew's "points" branch for where a detected
   // purchase gets routed here instead of into lots.
 
-  function addPointsPurchase(qty, unitCost) {
+  function addPointsPurchase(qty, unitCost, logKey) {
     qty = Number(qty);
     unitCost = Number(unitCost);
     if (!(qty > 0) || !(unitCost >= 0)) return;
     const existing = pointsLots.find((p) => !importHidesLot(p) && Math.round(p.unitCost) === Math.round(unitCost));
-    if (existing) {
-      existing.qty += qty;
-    } else {
-      pointsLots.push({ qty, unitCost, ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : Date.now() });
-    }
+    const row = existing || { qty: 0, unitCost, ts: importCutoffMs && importEntryTsMs ? importEntryTsMs : Date.now() };
+    row.qty += qty;
+    if (!existing) pointsLots.push(row);
+    stampLog(row, logKey);
     savePointsStats(pointsLots);
   }
 
@@ -2779,6 +3346,7 @@
   }
 
   function resetPointsStats() {
+    cloudForceReplace([POINTS_STATS_KEY]);
     pointsLots = [];
     savePointsStats(pointsLots); // stored empty, not deleted: that is how a clear syncs
   }
@@ -2827,11 +3395,11 @@
   // this merges them now under exactly its key. Safe by definition: every field
   // that makes two lots different is part of the key, so a merge only ever joins
   // lots that are interchangeable. Idempotent.
-  function mergeIdenticalLots() {
+  // Returns the list with same item/price/stats/seller lots folded into the first.
+  function foldLots(list) {
     const byKey = new Map();
-    let changed = false;
     const keep = [];
-    for (const l of lots) {
+    for (const l of list) {
       if (!(Number(l.qty) > 0)) { keep.push(l); continue; }
       const key = normalize(l.itemName) + '|' + Math.round(l.unitCost) + '|' + (l.statsKey ?? '') + '|' + (l.seller ?? '');
       const first = byKey.get(key);
@@ -2842,15 +3410,14 @@
         for (const u of l.uids) if (!first.uids.includes(u)) first.uids.push(u);
       }
       first.ts = Math.min(Number(first.ts) || 0, Number(l.ts) || 0);
-      changed = true;
+      for (const key of l.logs || []) stampLog(first, key);
     }
-    if (changed) { lots = keep; saveLots(lots); }
+    return keep;
   }
-
-  // Rename lots stored by an older build under a price-polluted name (see
-  // cleanParsedItemName) so a later sale can finally consume them. Rename only,
-  // never merge: a clean lot at the same price may be a separate purchase, and
-  // folding the two could hide one of them. Idempotent.
+  function mergeIdenticalLots() {
+    const keep = foldLots(lots);
+    if (keep.length !== lots.length) { lots = keep; saveLots(lots); }
+  }
   function migratePollutedLotNames() {
     let changed = false;
     for (const l of lots) {
@@ -3014,7 +3581,7 @@
     };
     // The Torn log entry this sale came from, so processSaleEntry can refuse a repeat
     // even if the processed-id ledger was lost. Rows written before this field, and
-    // manual/trade sales, simply have no logId.
+    // manual sales, simply have no logId. Trade sales use 'trade:<id>' (for sync).
     if (logId != null) record.logId = String(logId);
     // Feed the break-even guard. Done for EVERY sale, including ones with no cost
     // basis: "what does this sell for" is a separate question from "what did it
@@ -3050,6 +3617,11 @@
       return null;
     }
     saveSellBench();
+    if (record.logId != null) {
+      const points = market === 'points';
+      const taken = lotsTaken(JSON.parse(before), points ? pointsLots : lots, points ? (p) => Math.round(p.unitCost) : (l) => l.id);
+      journalEvent({ t: 'sale', key: record.logId, row: record.id, [points ? 'pts' : 'lots']: taken });
+    }
     // A recorded sale is the signal that proves the whole sell path reached storage
     // for this device - split by market so 'all trades, no market sells' is legible.
     Diag.bump('salesRecorded');
@@ -3058,6 +3630,7 @@
   }
 
   function clearSalesHistory() {
+    cloudForceReplace([SALES_KEY, SELL_BENCH_KEY]);
     salesData = { totals: emptySalesTotals(), recent: [], daily: {}, items: {} };
     saveSales(salesData); // stored empty, not deleted: that is how a clear syncs
     sellBench = { seeded: false, items: {} };
@@ -3069,6 +3642,7 @@
   // are their own permanent ledgers (salesData.daily / salesData.items), so zeroing
   // the totals and the recent list leaves them exactly as they were.
   function clearRecentSales() {
+    cloudForceReplace([SALES_KEY]);
     const daily = salesData.daily || {};
     const items = itemLedger();
     // A hand-typed cost basis lives only on its `recent` row and is folded into the
@@ -3422,7 +3996,9 @@
   sellBench = loadSellBench();
 
   function loadSellBench() {
-    const parsed = readJSON(SELL_BENCH_KEY, null);
+    return normalizeSellBench(readJSON(SELL_BENCH_KEY, null));
+  }
+  function normalizeSellBench(parsed) {
     if (parsed && typeof parsed === 'object' && parsed.items && typeof parsed.items === 'object') {
       return { seeded: !!parsed.seeded, items: parsed.items };
     }
@@ -7720,6 +8296,13 @@
       // api ticket so a later on-page sighting of the same purchase defers to us.
       if (!importCutoffMs && consumeTicket('dom', fingerprint, boughtAt)) {
         log('duplicate suppressed (API poll re-saw a purchase the page already stored)', fingerprint);
+        const key = String(source).slice('api-log:'.length);
+        const isPoints = normalize(itemName) === 'points';
+        const rows = isPoints ? pointsLots : lots;
+        const row = [...rows].reverse().find((r) => Math.round(r.unitCost) === Math.round(unitCost) &&
+          (isPoints || normalize(r.itemName) === normalize(itemName)));
+        if (row) { stampLog(row, key); if (isPoints) savePointsStats(pointsLots); else saveLots(lots); }
+        journalPairLog(fingerprint, boughtAt, key);
         // The DOM scan that stored it had no uid; the API does. Back-fill it so a
         // future sale can still match this copy exactly (see annotateLotUid).
         annotateLotUid(itemName, unitCost, uid);
@@ -7753,8 +8336,11 @@
     // Points get spent, not resold like flip inventory - tracked as a
     // lifetime spend total instead of a Holdings row (see POINTS TRACKER
     // section above).
+    const logKey = isApiPollFallback ? String(source).slice('api-log:'.length) : undefined;
+    const event = { t: 'buy', key: logKey, kind: isApiPollFallback ? 'api' : 'dom', fp: fingerprint, at: boughtAt, q: qty };
     if (normalize(itemName) === 'points') {
-      addPointsPurchase(qty, unitCost);
+      addPointsPurchase(qty, unitCost, logKey);
+      journalEvent(Object.assign(event, { pt: Math.round(unitCost) }));
       log('auto-logged points purchase via', source, qty, unitCost);
       renderAll();
       showToast(`FLIPR logged: ${qty.toLocaleString('en-US')} points @ ${money(unitCost)}`, () => undoPointsPurchase(qty, unitCost));
@@ -7765,8 +8351,10 @@
     // confirmation - so if none came through with this purchase, use what was
     // captured when the card's Buy was clicked (see captureWeaponStatsFromClick).
     stats = attachPendingWeaponStats(itemName, stats);
-    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid, seller, boughtAt);
+    const lotEntry = addLot(itemName, qty, unitCost, source, stats, uid, seller, boughtAt, logKey);
     if (lotEntry) {
+      journalEvent(Object.assign(event, { lot: lotEntry.id, name: normalize(lotEntry.itemName),
+        cost: Math.round(lotEntry.unitCost), statsKey: lotEntry.statsKey ?? null }));
       log('auto-logged purchase via', source, lotEntry);
       renderAll();
       // BREAK-EVEN GUARD: the toast is the last cheap moment to undo, so the verdict rides on it.
@@ -8951,7 +9539,7 @@ yasukuni sword|65|70|49|54
       const it = theirs.items[0];
       const unitCost = mine.money / it.qty;
       const lotsBefore = JSON.parse(JSON.stringify(lots));
-      const lotEntry = addLot(it.name, it.qty, unitCost, `trade:${tradeId}`, null, null);
+      const lotEntry = addLot(it.name, it.qty, unitCost, `trade:${tradeId}`, null, null, undefined, undefined, `trade:${tradeId}`);
       // Only a STORED lot counts as done: marking the trade first would lose it for
       // good, and a retry would add it a second time from memory.
       if (!lotEntry || !saveLots(lots)) {
@@ -8960,6 +9548,8 @@ yasukuni sword|65|70|49|54
         recordTradeAttempt(tradeId, 'record-failed');
         return;
       }
+      journalEvent({ t: 'buy', key: `trade:${tradeId}`, kind: 'trade', q: it.qty, lot: lotEntry.id,
+        name: normalize(lotEntry.itemName), cost: Math.round(lotEntry.unitCost), statsKey: lotEntry.statsKey ?? null });
       markTradeProcessed(tradeId);
       recordTradeAttempt(tradeId, 'recorded-buy', { item: it.name, qty: it.qty });
       renderAll();
@@ -8981,7 +9571,7 @@ yasukuni sword|65|70|49|54
       // booked against the copy that actually left: FIFO by name is only a guess
       // for unique weapons/armour, where each copy has its own cost.
       const prefer = it.stats ? (lot) => (lot.statsKey ?? null) === statsKeyOf(it.stats) : undefined;
-      const rec = recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds, null, prefer);
+      const rec = recordSale(it.name, it.qty, theirs.money, 0, 'trade', tsSeconds, null, prefer, `trade:${tradeId}`);
       if (!rec) {
         // Not stored (recordSale put Holdings back): leave the trade unmarked.
         recordTradeAttempt(tradeId, 'record-failed');
@@ -9642,7 +10232,7 @@ yasukuni sword|65|70|49|54
   // One detected use of `qty`: spend stock the reading showed outside Holdings
   // first (that spent counter is saved, so a reload cannot spend it again), and
   // only the shortfall off Holdings.
-  function applyLogUse(itemName, qty, tsMs) {
+  function applyLogUse(itemName, qty, tsMs, logId) {
     qty = Number(qty);
     if (!(qty > 0)) return null;
     const snap = loadInventorySnapshot();
@@ -9658,7 +10248,7 @@ yasukuni sword|65|70|49|54
       left -= take;
     }
     if (left <= 0) return true; // all from stock outside Holdings: handled, not a failure
-    const rec = takeHoldingAsUsed(itemName, left, tsMs);
+    const rec = takeHoldingAsUsed(itemName, left, tsMs, logId);
     // The Holdings take failed: put the untracked units back, or the retry would
     // spend them again and this use would vanish.
     if (!rec && snapSaved) {
@@ -9668,7 +10258,7 @@ yasukuni sword|65|70|49|54
     return rec;
   }
 
-  function takeHoldingAsUsed(itemName, qty, tsMs) {
+  function takeHoldingAsUsed(itemName, qty, tsMs, logId) {
     const lotsBefore = JSON.parse(JSON.stringify(lots)); // restore point: the take mutates lots in place
     const open = lots.filter((l) => l.qty > 0 && String(l.itemName).toLowerCase() === String(itemName).toLowerCase()).sort((a, b) => a.ts - b.ts);
     let left = qty;
@@ -9692,6 +10282,7 @@ yasukuni sword|65|70|49|54
       qty: snap.reduce((n, l) => n + l.qty, 0), cost,
       kind: 'used', pointsValue: 0, lots: snap,
     };
+    if (logId != null) rec.logId = String(logId);
     disposals.push(rec);
     // Holdings first, the record second, and back out of both if either write fails:
     // a saved row without the Holdings change would make Undo ADD the items, and a
@@ -9708,6 +10299,10 @@ yasukuni sword|65|70|49|54
       saveLots(lots); // best effort: if this also fails, in-memory and storage differ
       noteBatchSave(false);
       return null;
+    }
+    if (rec.logId) {
+      journalEvent({ t: 'use', key: rec.logId, name: normalize(itemName), disp: rec.id,
+        lots: Object.fromEntries(snap.map((s) => [s.id.split(':used:')[0], s.qty])) });
     }
     return rec;
   }
@@ -9869,6 +10464,7 @@ yasukuni sword|65|70|49|54
     // The raw stored ledgers as they were before the entry now being recorded, so a
     // failed write can undo that one entry and nothing recorded ahead of it.
     let entryBefore = [];
+    let journalBefore = 0;
     logBatchActive = true;
     logBatchSaveFailed = false;
     try {
@@ -9894,6 +10490,7 @@ yasukuni sword|65|70|49|54
           processedThisBatch.add(k);
           entryBefore = [STORAGE_KEY, SALES_KEY, POINTS_STATS_KEY, DISPOSALS_KEY, SELL_BENCH_KEY, PENDING_TICKETS_KEY]
             .map((key) => [key, Store.get(key, null)]);
+          journalBefore = journalRead().length;
         } else if (isLogIdProcessed(entryId)) {
           continue;
         }
@@ -9965,7 +10562,7 @@ yasukuni sword|65|70|49|54
         const uses = parseLogUse(entry);
         let applied = 0;
         for (const u of uses) {
-          const rec = Diag.guard('applyLogUse', () => applyLogUse(u.name, u.qty, (Number(entry.timestamp) || 0) * 1000));
+          const rec = Diag.guard('applyLogUse', () => applyLogUse(u.name, u.qty, (Number(entry.timestamp) || 0) * 1000, entry.id));
           if (rec) { applied++; matchedCount++; Diag.bump('logUseApplied'); }
         }
         // Nothing was deducted: hand the id back so a later poll retries it.
@@ -10109,6 +10706,7 @@ yasukuni sword|65|70|49|54
         if (saveProcessedLogIds(processedLogIds)) processedLogIdsDirty = false;
       }
       logBatchActive = false;
+      journalEndBatch(logBatchSaveFailed ? journalBefore : undefined);
     }
     // A sale or lot whose write failed (finding G1). The entry's id is claimed, so the
     // log can never retry it on its own: this has to be undone here or the sale is lost.
