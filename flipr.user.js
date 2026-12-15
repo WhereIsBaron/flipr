@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.6
+// @version      2.63.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.6';
+  const SCRIPT_VERSION = '2.63.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1685,7 +1685,7 @@ const FLIPR_W3 = (() => {
   const cloudAvailable = () => (isPDA() ? cloudHasPDABridge() : cloudHasGMXhr);
 
   async function cloudSignIn(apiKey) {
-    const r1 = await cloudRequest('POST', CLOUD_FUNCTION_URL, { 'Content-Type': 'application/json' }, JSON.stringify({ apiKey }));
+    const r1 = await cloudRequest('POST', CLOUD_FUNCTION_URL, { 'Content-Type': 'application/json' }, JSON.stringify({ apiKey, app: 'flipr', v: SCRIPT_VERSION }));
     const d1 = JSON.parse(r1.text || '{}');
     if (r1.status !== 200) throw new Error(d1.error || ('auth failed (' + r1.status + ')'));
     const r2 = await cloudRequest('POST',
@@ -1780,6 +1780,7 @@ const FLIPR_W3 = (() => {
           data: cloudToFs(snap),
           updatedAt: cloudToFs(updatedAt),
           playerId: cloudToFs(playerId),
+          scriptVersion: cloudToFs(SCRIPT_VERSION),
           v: cloudToFs(1),
         },
       } });
@@ -1803,6 +1804,7 @@ const FLIPR_W3 = (() => {
           data: cloudToFs({ __chunked: 1, n }),
           updatedAt: cloudToFs(updatedAt),
           playerId: cloudToFs(playerId),
+          scriptVersion: cloudToFs(SCRIPT_VERSION),
           v: cloudToFs(2),
         },
       } });
@@ -2431,6 +2433,7 @@ const FLIPR_W3 = (() => {
   // came from, and only read if the server says the cloud has moved.
   async function cloudSyncNow(push) {
     const a = cloudLoadAuth(); if (!a) return;
+    if (cloudBlocked()) return; // below the server's minimum version: sync is paused until the player updates
     let pending = cloudPendingSettings;
     cloudPendingSettings = null;
     for (let tries = 0; ; tries++) {
@@ -2511,7 +2514,7 @@ const FLIPR_W3 = (() => {
     for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove']) window.addEventListener(ev, mark, { passive: true, capture: true });
   } catch (e) { /* no window (self-check harness) */ }
   function cloudPushSoon() {
-    if (!cloudEnabled() || !cloudSignedIn()) return;
+    if (!cloudEnabled() || !cloudSignedIn() || cloudBlocked()) return;
     // Every push re-reads, compares and re-writes the WHOLE snapshot on the page's main
     // thread. A heavy trader's is several MB and their saves never stop, so 4 s after each
     // save froze the page (player report, 3.5k lots, fixed by turning sync off). So past
@@ -2581,6 +2584,7 @@ const FLIPR_W3 = (() => {
       const gap = isPDA() ? CLOUD_PULL_MIN_INTERVAL_MS : CLOUD_PULL_BIG_INTERVAL_MS;
       if (lastSync && (Date.now() - lastSync) < gap) return;
     }
+    cloudCheckVersion();
     cloudSync().catch((e) => log('cloud pull failed', e));
   }
   // Forced reconcile for the "Scan now" button - ignores the throttle and the
@@ -2645,6 +2649,36 @@ const FLIPR_W3 = (() => {
     try { await cloudSync(); } catch (e) { log('cloud wipe failed', e); }
   }
 
+  // Update check, cloud-sync users only (no sign-in = nothing is ever sent). Once a day it
+  // asks the sign-in server for the latest and minimum version. Below latest: a banner.
+  // Below minimum: cloud sync pauses (local tracking keeps working) until they update.
+  const UPDATE_INFO_KEY = 'flipr_update_info_v1';
+  const verParts = (v) => String(v || '').split('.').map((n) => parseInt(n, 10) || 0);
+  function verCmp(a, b) {
+    const x = verParts(a), y = verParts(b);
+    for (let i = 0; i < 3; i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; }
+    return 0;
+  }
+  function updateInfo() {
+    try { return JSON.parse(Store.get(UPDATE_INFO_KEY, '') || '{}') || {}; } catch (e) { return {}; }
+  }
+  function cloudBlocked() {
+    const i = updateInfo();
+    return !!(i.min && verCmp(SCRIPT_VERSION, i.min) < 0);
+  }
+  async function cloudCheckVersion() {
+    if (!cloudEnabled() || !cloudSignedIn()) return;
+    const i = updateInfo();
+    if (i.at && (Date.now() - i.at) < 24 * 3600 * 1000) return;
+    try {
+      const r = await cloudRequest('POST', CLOUD_FUNCTION_URL, { 'Content-Type': 'application/json' },
+        JSON.stringify({ op: 'version', app: 'flipr', v: SCRIPT_VERSION }));
+      if (r.status !== 200) return;
+      const d = JSON.parse(r.text || '{}');
+      Store.set(UPDATE_INFO_KEY, JSON.stringify({ at: Date.now(), latest: String(d.latest || ''), min: String(d.min || ''), message: String(d.message || '').slice(0, 200) }));
+      if (typeof cloudShowUpdate === 'function') cloudShowUpdate();
+    } catch (e) { /* offline or server down: try again next load */ }
+  }
   const CloudSync = {
     enable: cloudEnable,
     disableAndDelete: cloudDisableAndDelete,
@@ -6400,6 +6434,32 @@ const FLIPR_W3 = (() => {
     }
     cloudRefreshStatus();
   })();
+  // Update banner: amber when a newer version exists, red when this one is below the minimum.
+  function cloudShowUpdate() {
+    const body = panel.querySelector('.flipr-body');
+    if (!body) return;
+    let el = $('#flipr-update-banner');
+    const i = updateInfo();
+    const blocked = cloudBlocked();
+    const outdated = !!(i.latest && verCmp(SCRIPT_VERSION, i.latest) < 0);
+    if (!cloudEnabled() || !cloudSignedIn() || !(blocked || outdated)) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'flipr-update-banner';
+      body.insertBefore(el, body.firstChild);
+    }
+    el.style.cssText = 'margin:0 0 8px;padding:6px 8px;border-radius:4px;font-size:11px;color:#fff;background:' + (blocked ? '#8a2a2a' : '#7a5a14');
+    el.textContent = (blocked
+      ? 'This FLIPR (v' + SCRIPT_VERSION + ') is too old - cloud sync is paused until you update. '
+      : 'FLIPR v' + i.latest + ' is out (you have v' + SCRIPT_VERSION + '). ') + (i.message ? i.message + ' ' : '');
+    const a = document.createElement('a');
+    a.href = 'https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js';
+    a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = 'Update now';
+    a.style.cssText = 'color:#fff;font-weight:700;text-decoration:underline';
+    el.appendChild(a);
+  }
+  cloudShowUpdate();
 
   // Snapshot of non-sensitive state, meant to be pasted to the script
   // maintainer for debugging - never includes the API key itself, only
