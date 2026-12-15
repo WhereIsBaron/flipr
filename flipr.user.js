@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.3
+// @version      2.62.4
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.3';
+  const SCRIPT_VERSION = '2.62.4';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2501,47 +2501,42 @@ const FLIPR_W3 = (() => {
     for (const k of keys) force[k] = Date.now() + Math.random();
     cloudSaveMeta({ ...meta, force });
   }
-  let cloudPushFire = null;
+  const CLOUD_IDLE_MS = 120000; // big accounts: no input for this long before a push
   try {
     const mark = () => { cloudLastInputAt = Date.now(); };
     for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove']) window.addEventListener(ev, mark, { passive: true, capture: true });
-    // Switching away is the best moment for a big push: nobody is there to feel it.
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden && cloudPushQueuedAt && cloudPushFire && cloudLastSnapChars > 400000) {
-        if (cloudPushTimer) clearTimeout(cloudPushTimer);
-        cloudPushTimer = setTimeout(cloudPushFire, 1500);
-      }
-    });
   } catch (e) { /* no window (self-check harness) */ }
   function cloudPushSoon() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
-    if (cloudPushTimer) clearTimeout(cloudPushTimer);
     // Every push re-reads, compares and re-writes the WHOLE snapshot on the page's main
     // thread. A heavy trader's is several MB and their saves never stop, so 4 s after each
-    // save froze the page (player report, 3.5k lots, fixed by turning sync off). Past
-    // ~400 KB: wait at least 30 s and keep 2 min between pushes. Data is safe locally
-    // meanwhile and still pushed on the next load if the tab closes first.
-    let delay = CLOUD_PUSH_DEBOUNCE_MS;
-    if (cloudLastSnapChars > 400000) delay = Math.max(30000, cloudLastPushAt + 120000 - Date.now());
+    // save froze the page (player report, 3.5k lots, fixed by turning sync off). So past
+    // ~400 KB the push happens only when the player has gone quiet (no input for 2 min),
+    // once per burst of changes: after it, nothing more is sent until something changes
+    // again. Held at most 30 min of constant use. Data is safe locally meanwhile and still
+    // pushed on the next load if the tab closes first.
     const big = cloudLastSnapChars > 400000;
-    if (!cloudPushQueuedAt) cloudPushQueuedAt = Date.now();
     const fire = () => {
       cloudPushQueuedAt = 0;
       cloudLastPushAt = Date.now();
       cloudSync(true).catch((e) => log('cloud push failed', e));
     };
-    cloudPushFire = fire;
-    // Big accounts: when the timer is due, hold the push while the player is actively
-    // using the page (input in the last 8 s) and send it once they go quiet or switch
-    // tabs. Never held more than 10 min past the first unsent change.
+    if (!big) {
+      if (cloudPushTimer) clearTimeout(cloudPushTimer);
+      cloudPushTimer = setTimeout(fire, CLOUD_PUSH_DEBOUNCE_MS);
+      return;
+    }
+    if (cloudPushQueuedAt) return; // already waiting for a quiet moment
+    cloudPushQueuedAt = Date.now();
     const due = () => {
-      if (big && !document.hidden && Date.now() - cloudLastInputAt < 8000 && Date.now() - cloudPushQueuedAt < 600000) {
-        cloudPushTimer = setTimeout(due, 5000);
+      const quiet = Date.now() - cloudLastInputAt;
+      if (quiet < CLOUD_IDLE_MS && Date.now() - cloudPushQueuedAt < 1800000) {
+        cloudPushTimer = setTimeout(due, CLOUD_IDLE_MS - quiet + 1000);
         return;
       }
       fire();
     };
-    cloudPushTimer = setTimeout(due, delay);
+    cloudPushTimer = setTimeout(due, CLOUD_IDLE_MS);
   }
   // The hook every saver calls. Stamps this device's data as freshly changed (so
   // newest-wins favors it) and schedules a debounced push.
@@ -2624,6 +2619,7 @@ const FLIPR_W3 = (() => {
     try { if (a) await debugFsDelete(a.uid); } catch (e) { log('debug delete failed', e); }
     setCloudEnabled(false);
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
+    cloudPushQueuedAt = 0;
     cloudSaveAuth(null); cloudIdToken = null; cloudIdTokenExpiry = 0; cloudSaveMeta({});
     cloudDropBase();
   }
@@ -2633,6 +2629,7 @@ const FLIPR_W3 = (() => {
   async function cloudWipe() {
     const a = cloudLoadAuth(); if (!a) return;
     if (cloudPushTimer) { clearTimeout(cloudPushTimer); cloudPushTimer = null; }
+    cloudPushQueuedAt = 0;
     try { await debugFsDelete(a.uid); } catch (e) { log('debug wipe failed', e); }
     cloudSaveMeta({ dataModifiedAt: Date.now(), lastSyncAt: Date.now(), replace: Date.now() });
     cloudDropBase();
