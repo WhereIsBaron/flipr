@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.5
+// @version      2.62.6
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.5';
+  const SCRIPT_VERSION = '2.62.6';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2561,6 +2561,8 @@ const FLIPR_W3 = (() => {
   }
   // Min gap between automatic cloud reconciles on the PDA (see cloudInitFromLoad).
   const CLOUD_PULL_MIN_INTERVAL_MS = 3 * 60 * 1000;
+  // Big accounts: a pull downloads, parses and merges multi-MB, so do it far less often on page loads.
+  const CLOUD_PULL_BIG_INTERVAL_MS = 30 * 60 * 1000;
   function cloudInitFromLoad() {
     if (!cloudEnabled() || !cloudSignedIn() || !cloudAvailable()) return;
     // Manual-scan mode: the cloud reconcile waits for the "Scan now" button,
@@ -2576,7 +2578,8 @@ const FLIPR_W3 = (() => {
     // cloud copy. Local data is the fast path either way.
     if (isPDA() || String(Store.get(STORAGE_KEY, '') || '').length > 300000) {
       const lastSync = Number(cloudLoadMeta().lastSyncAt || 0);
-      if (lastSync && (Date.now() - lastSync) < CLOUD_PULL_MIN_INTERVAL_MS) return;
+      const gap = isPDA() ? CLOUD_PULL_MIN_INTERVAL_MS : CLOUD_PULL_BIG_INTERVAL_MS;
+      if (lastSync && (Date.now() - lastSync) < gap) return;
     }
     cloudSync().catch((e) => log('cloud pull failed', e));
   }
@@ -8338,6 +8341,10 @@ const FLIPR_W3 = (() => {
   scanMutationsForPurchaseText = Perf.wrap('scanMutationsForPurchaseText', scanMutationsForPurchaseText);
   scanTradeLog = Perf.wrap('scanTradeLog', scanTradeLog);
   annotateTradePage = Perf.wrap('annotateTradePage', annotateTradePage);
+  cloudBuildSnapshot = Perf.wrap('cloudBuildSnapshot', cloudBuildSnapshot);
+  cloudApplySnapshot = Perf.wrap('cloudApplySnapshot', cloudApplySnapshot);
+  cloudMergeSnapshots = Perf.wrap('cloudMergeSnapshots', cloudMergeSnapshots);
+  cloudSyncNow = Perf.wrap('cloudSyncNow', cloudSyncNow);
   migrateLegacyPointsLots();
   seedSellBench();
   migrateMuseumDisposalsToPoints();
