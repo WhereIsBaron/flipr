@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.61.2
+// @version      2.62.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.61.2';
+  const SCRIPT_VERSION = '2.62.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -6360,6 +6360,45 @@ const FLIPR_W3 = (() => {
   // Snapshot of non-sensitive state, meant to be pasted to the script
   // maintainer for debugging - never includes the API key itself, only
   // whether one is set. See the COMPLIANCE NOTE at the top of the file.
+  // PERF: in-memory timing of FLIPR's own hot jobs, so a 'the page lags' debug export
+  // says which one is slow. Never saved, never uploaded: it rides only in the manual
+  // export. Sync functions are timed exactly; async ones (pollLog) are wall time and
+  // include their network wait. longTasks = main-thread stalls >50 ms from ANY script
+  // on the page, to tell FLIPR apart from everything else.
+  const Perf = (() => {
+    const m = {};
+    const lt = { n: 0, totalMs: 0, maxMs: 0 };
+    const startedAt = Date.now();
+    function rec(name, ms) {
+      const e = m[name] || (m[name] = { n: 0, totalMs: 0, maxMs: 0, over50: 0, lastMs: 0 });
+      e.n += 1; e.totalMs += ms; e.lastMs = ms;
+      if (ms > e.maxMs) e.maxMs = ms;
+      if (ms > 50) e.over50 += 1;
+    }
+    try {
+      new PerformanceObserver((l) => { for (const x of l.getEntries()) { lt.n += 1; lt.totalMs += x.duration; if (x.duration > lt.maxMs) lt.maxMs = x.duration; } }).observe({ entryTypes: ['longtask'] });
+    } catch (e) { /* not supported (some PDA webviews) */ }
+    function wrap(name, fn) {
+      return function () {
+        const t = performance.now();
+        let r;
+        try { r = fn.apply(this, arguments); } catch (e) { rec(name, performance.now() - t); throw e; }
+        if (r && typeof r.then === 'function') return r.finally(() => rec(name + ' (async wall)', performance.now() - t));
+        rec(name, performance.now() - t);
+        return r;
+      };
+    }
+    function snapshot() {
+      const jobs = {};
+      Object.keys(m).sort((a, b) => m[b].totalMs - m[a].totalMs).forEach((k) => {
+        const e = m[k];
+        jobs[k] = { n: e.n, totalMs: Math.round(e.totalMs), avgMs: +(e.totalMs / e.n).toFixed(1), maxMs: Math.round(e.maxMs), over50: e.over50, lastMs: Math.round(e.lastMs) };
+      });
+      return { sinceMin: Math.round((Date.now() - startedAt) / 60000), lots: lots.length, openLots: lots.filter((l) => l.qty > 0).length, longTasks: { n: lt.n, totalMs: Math.round(lt.totalMs), maxMs: Math.round(lt.maxMs) }, jobs };
+    }
+    return { rec, wrap, snapshot };
+  })();
+
   function buildDebugExport() {
     return {
       scriptVersion: SCRIPT_VERSION,
@@ -6494,6 +6533,7 @@ const FLIPR_W3 = (() => {
       // persisted trade trace, environment). Same data a maintainer can read from
       // the user's cloud doc - included here so a pasted export carries it too.
       diag: Diag.snapshot(),
+      perf: Perf.snapshot(),
       // Only when this export is made while ON the Items page: a compact sample
       // of how inventory tiles are displayed (see captureItemsPageSample).
       itemsPageSample: captureItemsPageSample(),
@@ -8247,6 +8287,16 @@ const FLIPR_W3 = (() => {
     }
     refreshStatusLine();
   }
+  // Time the hot jobs (see PERF). Done once, here, before the first render.
+  renderAll = Perf.wrap('renderAll', renderAll);
+  renderHoldings = Perf.wrap('renderHoldings', renderHoldings);
+  renderProfits = Perf.wrap('renderProfits', renderProfits);
+  saveLots = Perf.wrap('saveLots', saveLots);
+  pollLog = Perf.wrap('pollLog', pollLog);
+  scanForPriceField = Perf.wrap('scanForPriceField', scanForPriceField);
+  scanMutationsForPurchaseText = Perf.wrap('scanMutationsForPurchaseText', scanMutationsForPurchaseText);
+  scanTradeLog = Perf.wrap('scanTradeLog', scanTradeLog);
+  annotateTradePage = Perf.wrap('annotateTradePage', annotateTradePage);
   migrateLegacyPointsLots();
   seedSellBench();
   migrateMuseumDisposalsToPoints();
