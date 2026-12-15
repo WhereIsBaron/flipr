@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.2
+// @version      2.62.3
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.2';
+  const SCRIPT_VERSION = '2.62.3';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1651,7 +1651,7 @@ const FLIPR_W3 = (() => {
   let cloudAuth = null;
   let cloudIdToken = null, cloudIdTokenExpiry = 0, cloudPushTimer = null, cloudBusy = false;
   // Size of the last snapshot and when the last push fired: a big account is pushed less often (see cloudPushSoon).
-  let cloudLastSnapChars = 0, cloudLastPushAt = 0;
+  let cloudLastSnapChars = 0, cloudLastPushAt = 0, cloudPushQueuedAt = 0, cloudLastInputAt = 0;
   const cloudLoadAuth = () => {
     if (cloudAuth) return cloudAuth;
     try { const raw = Store.get(CLOUD_AUTH_KEY, ''); cloudAuth = raw ? JSON.parse(raw) : null; } catch (e) { cloudAuth = null; }
@@ -2501,6 +2501,18 @@ const FLIPR_W3 = (() => {
     for (const k of keys) force[k] = Date.now() + Math.random();
     cloudSaveMeta({ ...meta, force });
   }
+  let cloudPushFire = null;
+  try {
+    const mark = () => { cloudLastInputAt = Date.now(); };
+    for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'mousemove']) window.addEventListener(ev, mark, { passive: true, capture: true });
+    // Switching away is the best moment for a big push: nobody is there to feel it.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && cloudPushQueuedAt && cloudPushFire && cloudLastSnapChars > 400000) {
+        if (cloudPushTimer) clearTimeout(cloudPushTimer);
+        cloudPushTimer = setTimeout(cloudPushFire, 1500);
+      }
+    });
+  } catch (e) { /* no window (self-check harness) */ }
   function cloudPushSoon() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
     if (cloudPushTimer) clearTimeout(cloudPushTimer);
@@ -2511,10 +2523,25 @@ const FLIPR_W3 = (() => {
     // meanwhile and still pushed on the next load if the tab closes first.
     let delay = CLOUD_PUSH_DEBOUNCE_MS;
     if (cloudLastSnapChars > 400000) delay = Math.max(30000, cloudLastPushAt + 120000 - Date.now());
-    cloudPushTimer = setTimeout(() => {
+    const big = cloudLastSnapChars > 400000;
+    if (!cloudPushQueuedAt) cloudPushQueuedAt = Date.now();
+    const fire = () => {
+      cloudPushQueuedAt = 0;
       cloudLastPushAt = Date.now();
       cloudSync(true).catch((e) => log('cloud push failed', e));
-    }, delay);
+    };
+    cloudPushFire = fire;
+    // Big accounts: when the timer is due, hold the push while the player is actively
+    // using the page (input in the last 8 s) and send it once they go quiet or switch
+    // tabs. Never held more than 10 min past the first unsent change.
+    const due = () => {
+      if (big && !document.hidden && Date.now() - cloudLastInputAt < 8000 && Date.now() - cloudPushQueuedAt < 600000) {
+        cloudPushTimer = setTimeout(due, 5000);
+        return;
+      }
+      fire();
+    };
+    cloudPushTimer = setTimeout(due, delay);
   }
   // The hook every saver calls. Stamps this device's data as freshly changed (so
   // newest-wins favors it) and schedules a debounced push.
