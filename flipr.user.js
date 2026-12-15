@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.0
+// @version      2.62.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.0';
+  const SCRIPT_VERSION = '2.62.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -9459,6 +9459,9 @@ yasukuni sword|65|70|49|54
     return Array.isArray(a) ? a.map(String) : [];
   }
   function isTradeProcessed(id) {
+    // Fast path: the ledger only grows, so a hit never needs the storage re-read below.
+    // The trade page asks this on every DOM change; the re-read parses the whole ledger.
+    if (processedTrades.includes(String(id))) return true;
     // Re-read each time: another tab may have recorded this trade since this one loaded.
     processedTrades = [...new Set([...loadProcessedTrades(), ...processedTrades])];
     return processedTrades.includes(String(id));
@@ -10113,7 +10116,11 @@ yasukuni sword|65|70|49|54
     if (!isTradeLogPage()) { Diag.bump('tradeGate:notLogPage'); Diag.note('tradeUrl', maskUrlShape()); return; }
     const tradeId = currentTradeId();
     if (!tradeId) { Diag.bump('tradeGate:noTradeId'); Diag.note('tradeUrl', maskUrlShape()); return; }
-    if (isTradeProcessed(tradeId)) { recordTradeAttempt(tradeId, 'already-recorded'); return; }
+    if (isTradeProcessed(tradeId)) {
+      // Once per trade id: this runs on every trade-page DOM change, and each note is a Diag write.
+      if (readTradeLogImpl.noted !== tradeId) { readTradeLogImpl.noted = tradeId; recordTradeAttempt(tradeId, 'already-recorded'); }
+      return;
+    }
 
     const cont = document.querySelector('.trade-cont');
     if (!cont) { recordTradeAttempt(tradeId, 'no-trade-cont', { hint: tradeContainerHint() }); return; } // not rendered yet, OR the DOM changed - hint samples what IS present
