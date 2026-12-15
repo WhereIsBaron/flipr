@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.18
+// @version      2.57.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -16,11 +16,12 @@
 // @grant        GM_xmlhttpRequest
 // @connect      api.torn.com
 // @connect      yata.yt
+// @connect      weav3r.dev
 // @connect      bustr-jail-bust-assistant.netlify.app
 // @connect      identitytoolkit.googleapis.com
 // @connect      securetoken.googleapis.com
 // @connect      firestore.googleapis.com
-// @antifeature  tracking Opt-in Cloud sync (off by default) backs up your own FLIPR data, and opt-in debug uploads send diagnostics (holdings and sales only if you tick it), to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
+// @antifeature  tracking The Item Market "Bazaar Prices" panel (Settings tick, on by default) sends only the item id you are viewing to weav3r.dev. Opt-in Cloud sync (off by default) backs up your own FLIPR data, and opt-in debug uploads send diagnostics (holdings and sales only if you tick it), to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
 // @license      MIT
 // ==/UserScript==
 
@@ -35,6 +36,12 @@
 // entered themselves. It never performs a game action and never calls any
 // Torn endpoint other than the official read-only Torn API, using the user's
 // own key, for the user's own account. Keep it that way.
+//
+// BAZAAR PRICES (Settings tick, on by default): on the Item Market only, it asks
+// weav3r.dev (a community site, not Torn) for the cheapest bazaar listings of the
+// item you are viewing. It sends ONLY that item id - never your Torn key, name or
+// any of your data - and the Torn key is only ever sent to api.torn.com. Off = no
+// requests at all.
 //
 // CLOUD SYNC (opt-in, OFF by default): together with the opt-in debug upload
 // below, the only data FLIPR ever sends off the
@@ -68,6 +75,66 @@
 // "Sell Check" panel always works standalone. Flip DEBUG to true and
 // report the console output if it needs tightening.
 
+// ===========================================================================
+// weav3r.dev transport (Bazaar Prices panel). Sits ABOVE the main IIFE so the panel
+// can never hit it in its TDZ. Sends ONLY the item id: no Torn key, no player data.
+// weav3r allows 60 listing calls/min per IP at limit=10; a 429 sets ONE cooldown in
+// storage shared by every open tab. Callers get { error } on any failure and MUST NOT
+// treat that as "no listings" (an error read as empty hides real deals).
+// ===========================================================================
+const FLIPR_W3 = (() => {
+  const PDA_TOKEN = '###PDA-APIKEY###';
+  const isPDA = !/^(###).+(###)$/.test(PDA_TOKEN);
+  const useGM = typeof GM_getValue === 'function' && !isPDA;
+  const get = (k, d) => {
+    try {
+      if (useGM) return GM_getValue(k, d);
+      const v = localStorage.getItem('flipr_' + k);
+      return v === null ? d : v;
+    } catch (e) { return d; }
+  };
+  const set = (k, v) => {
+    try { if (useGM) GM_setValue(k, v); else localStorage.setItem('flipr_' + k, String(v)); } catch (e) { /* ignore */ }
+  };
+  const COOL_NAME = 'flipr_w3_cooldown_until';
+  const COOLDOWN_MS = 65 * 1000; // a per-minute window, plus a little slack
+  function cooldownLeftMs() {
+    return Math.max(0, (Number(get(COOL_NAME, 0)) || 0) - Date.now());
+  }
+  function raw(url) {
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== 'function') { resolve({ status: 0, err: 'no GM_xmlhttpRequest' }); return; }
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        timeout: 12000,
+        onload: (r) => resolve({ status: r.status, text: r.responseText, headers: r.responseHeaders || '' }),
+        onerror: () => resolve({ status: 0, err: 'network error' }),
+        ontimeout: () => resolve({ status: 0, err: 'timed out' }),
+      });
+    });
+  }
+  // -> { listings: [...] } (possibly empty = weav3r really has none) | { error, cooldownMs? }
+  async function listings(itemId) {
+    const left = cooldownLeftMs();
+    if (left > 0) return { error: 'rate limited', cooldownMs: left };
+    const r = await raw('https://weav3r.dev/api/marketplace/' + encodeURIComponent(itemId) + '?limit=10');
+    if (r.status === 429) {
+      const m = /retry-after:\s*(\d+)/i.exec(r.headers || '');
+      const wait = m ? Math.min(180, Math.max(5, Number(m[1]))) * 1000 : COOLDOWN_MS;
+      set(COOL_NAME, Date.now() + wait);
+      return { error: 'rate limited', cooldownMs: wait };
+    }
+    if (!r.status) return { error: r.err || 'network error' };
+    if (r.status < 200 || r.status >= 300) return { error: 'HTTP ' + r.status };
+    try {
+      const d = JSON.parse(r.text);
+      return { listings: Array.isArray(d.listings) ? d.listings : [] };
+    } catch (e) { return { error: 'unexpected response' }; }
+  }
+  return { listings, cooldownLeftMs };
+})();
+
 (async () => {
   'use strict';
 
@@ -76,7 +143,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.18';
+  const SCRIPT_VERSION = '2.57.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -5031,6 +5098,13 @@
           <div class="flipr-hint">Logs a buy the moment it happens on the page.</div>
           <div class="flipr-opt">
             <label class="flipr-checkbox-row">
+              <input type="checkbox" id="flipr-bzr-on">
+              Bazaar Prices panel
+            </label>
+          </div>
+          <div class="flipr-hint">On the Item Market, shows the cheapest bazaars for the item you are viewing (data from weav3r.dev). Only the item id is sent to weav3r, never your Torn key. Untick to switch it off completely.</div>
+          <div class="flipr-opt">
+            <label class="flipr-checkbox-row">
               <input type="checkbox" id="flipr-manual-scan">
               Manual scan
             </label>${q('manualscan')}
@@ -5688,6 +5762,14 @@
     saveSettings(settings);
     applyLauncherMode();
   });
+
+  const bzrOnBox = $('#flipr-bzr-on');
+  if (bzrOnBox) {
+    try { bzrOnBox.checked = localStorage.getItem('flipr_bzr_on') !== '0'; } catch (e) { bzrOnBox.checked = true; }
+    bzrOnBox.addEventListener('change', () => {
+      try { localStorage.setItem('flipr_bzr_on', bzrOnBox.checked ? '1' : '0'); } catch (e) { /* ignore */ }
+    });
+  }
 
   $('#flipr-scan-page-text').checked = settings.scanPageText;
   $('#flipr-scan-page-text').addEventListener('change', (e) => {
@@ -12081,4 +12163,552 @@ yasukuni sword|65|70|49|54
   mqStart();
 
   log('FLIPR ready, version', SCRIPT_VERSION);
+})();
+
+// ===========================================================================
+// Bazaar Prices on the Item Market (second, independent panel)
+// ---------------------------------------------------------------------------
+// Its own DOM and state; it touches nothing in the FLIPR IIFE above. On the Item
+// Market it lists the cheapest bazaar listings for the item you are viewing, so you
+// can buy from a bazaar and skip Torn's 5% market tax. It is the ONLY part of this
+// file that talks to weav3r.dev, and it sends only the item id (see FLIPR_W3 near the
+// top). Settings > "Bazaar Prices panel" turns it off completely (no requests).
+// ===========================================================================
+(() => {
+  'use strict';
+
+  const DEBUG = false;
+  const log = (...a) => { if (DEBUG) console.log('[FLIPR-BZR]', ...a); };
+
+  const VERIFY_TOP = 3; // how many of the cheapest rows to confirm against Torn live
+
+  const CACHE_TTL_MS = 60 * 1000; // reuse a weav3r response for 60s per item (freshness vs load)
+  // Re-fetch the item currently on screen this often, so prices do not sit frozen
+  // while you look at them. Only ever ONE item (the one you are viewing), so this adds
+  // about 1 call/min to weav3r.
+  const AUTO_REFRESH_MS = 60 * 1000;
+  const MAX_ROWS = 8; // how many of the cheapest bazaars to list
+  const POLL_MS = 900; // re-check which item is on screen (DOM only, NO network - the market is a SPA)
+  // Hard floor between actual weav3r network calls, GLOBAL across items. Even if you
+  // click through items faster than this, weav3r is hit at most once per this window
+  // (so a worst-case ceiling of ~30 calls/min), which keeps this polite to a
+  // community API. Normal single-item viewing is unaffected: the timer is old, so the
+  // first look fetches instantly. Raise it to be gentler, lower it to feel snappier.
+  const MIN_FETCH_GAP_MS = 2000;
+  const FETCH_TIMEOUT_MS = 12000;
+  const POS_KEY = 'flipr_bzr_pos_v1';
+  const COLLAPSED_KEY = 'flipr_bzr_collapsed_v1';
+  const ON_KEY = 'flipr_bzr_on'; // '0' = off (Settings tick); anything else = on
+  function bzrEnabled() { try { return localStorage.getItem(ON_KEY) !== '0'; } catch (e) { return true; } }
+
+  ////  ITEM MARKET + ITEM-ID DETECTION  ////
+  function isItemMarketPage() {
+    const u = location.href.toLowerCase();
+    return u.includes('imarket.php') || u.includes('sid=itemmarket') || u.includes('item-market');
+  }
+  function itemIdFromUrl() {
+    const m = location.href.match(/item(?:id)?=(\d+)/i);
+    return m ? m[1] : null;
+  }
+  // Item images carry the STABLE /images/items/{id}/ path (not a hashed class). The
+  // viewed item repeats its image once per listing row, so the most frequent id wins.
+  function itemFromImages() {
+    const counts = new Map();
+    const names = new Map();
+    document.querySelectorAll('img[src*="/images/items/"]').forEach((img) => {
+      const m = img.src.match(/\/images\/items\/(\d+)\//);
+      if (!m) return;
+      const id = m[1];
+      counts.set(id, (counts.get(id) || 0) + 1);
+      const alt = (img.alt || '').trim();
+      if (alt && !names.has(id)) names.set(id, alt);
+    });
+    let best = null;
+    let bestVotes = 0;
+    for (const [id, n] of counts) {
+      if (n > bestVotes) { best = id; bestVotes = n; }
+    }
+    return best ? { id: best, name: names.get(best) || '', votes: bestVotes } : null;
+  }
+  // The item name, resolved from the item id independently of HOW the id was found
+  // (URL detection gives no name on its own). Torn sets each item image's `alt` to
+  // the item name; if that is missing, fall back to the category-grid cell's text,
+  // skipping listing rows (they contain "available" and a seller name, not the item).
+  function nameForId(id) {
+    const imgs = document.querySelectorAll(`img[src*="/images/items/${id}/"]`);
+    for (const img of imgs) {
+      const alt = (img.alt || '').trim();
+      if (alt) return alt;
+    }
+    for (const img of imgs) {
+      const box = img.closest('li,[class*="item" i]') || img.parentElement;
+      if (!box) continue;
+      const t = (box.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/available/i.test(t)) continue; // a listing row (Seller ... N available), not the item name
+      const m = t.match(/^([A-Za-z][A-Za-z '&.-]{1,38}?)\s*(?:\$|\()/);
+      if (m && m[1].trim().length > 1) return m[1].trim();
+    }
+    return '';
+  }
+
+  // Fully automatic: URL first (cheap - just a regex), then, ONLY if the URL has no
+  // id, the most-frequent item image on the page. The item NAME is not resolved here
+  // (that is a DOM query) - it is looked up only when the item actually changes (see
+  // tick), so the per-tick cost on the Item Market is just a regex and a compare, not
+  // a full-page image scan. That per-tick DOM work was what bogged the page down over
+  // time. No manual override (a stuck bad id like "0" was worse than an occasional miss).
+  // The image fallback walks EVERY item image on the page, which on a category view
+  // is a lot, and the URL carries no item id there - so this used to run every 900ms.
+  // Cache it: the page cannot meaningfully change faster than this anyway.
+  let imgScanAt = 0;
+  let imgScanResult = null;
+  function itemFromImagesCached() {
+    if (Date.now() - imgScanAt < 3000) return imgScanResult;
+    imgScanAt = Date.now();
+    imgScanResult = itemFromImages();
+    return imgScanResult;
+  }
+
+  // WHICH ITEM ARE YOU LOOKING AT. On the new React Item Market a category view shows
+  // many items at once, so "most frequent image" only ever guesses whichever item has
+  // the most listings on screen - not the one you care about. A CLICK on a tile is the
+  // real signal of intent, so a click picks the item and PINS it: the panel then stays
+  // on that item while you move the mouse across other tiles or down to the panel to
+  // open a bazaar. Hovering deliberately does NOT change it - if it did, you could never
+  // travel to the panel to click a listing without the item switching out from under
+  // you. Purely passive: we read the id off the tile's item image in the capture phase,
+  // no preventDefault, never touching Torn's own click handling.
+  let focusItem = null; // { id, name } - the tile you clicked; stays until you click another
+
+  // The item behind a click. Walks up from the click target and accepts an ancestor
+  // only while every item image inside it is the SAME item - i.e. one tile (the image
+  // may repeat in an expanded buy row). The moment it reaches a container holding
+  // several DIFFERENT items (the grid, the sidebar) it stops and returns nothing rather
+  // than grabbing the first image on the page. That false "nearest image" match was why
+  // a click on empty space kept pinning an unrelated sidebar item (#6, "default").
+  function tileItemFromClick(node) {
+    const parse = (img) => {
+      const m = img && img.src && img.src.match(/\/images\/items\/(\d+)\//);
+      return m && m[1] !== '0' ? { id: m[1], name: (img.alt || '').trim() } : null;
+    };
+    let el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+    for (let i = 0; el && i < 8; i++, el = el.parentElement) {
+      if (el.matches && el.matches('img[src*="/images/items/"]')) return parse(el); // the image itself
+      if (!el.querySelectorAll) continue;
+      const imgs = el.querySelectorAll('img[src*="/images/items/"]');
+      if (!imgs.length) continue;
+      let hit = null, mixed = false;
+      for (const img of imgs) {
+        const got = parse(img);
+        if (!got) continue;
+        if (!hit) hit = got;
+        else if (got.id !== hit.id) { mixed = true; break; }
+      }
+      if (mixed) return null; // this ancestor spans several items (the grid): refuse to guess
+      if (hit) return hit;    // one item, possibly repeated in an expanded row: that is the tile
+    }
+    return null;
+  }
+  document.addEventListener('click', (e) => {
+    if (!isItemMarketPage()) return;
+    const hit = tileItemFromClick(e.target);
+    if (hit) focusItem = hit; // a click is deliberate: pin this item
+  }, true);
+
+  function detectItem() {
+    const urlId = itemIdFromUrl();
+    if (urlId && urlId !== '0') return { id: urlId, source: 'url' };
+    if (focusItem) return { id: focusItem.id, source: 'click' }; // the tile you clicked, pinned
+    // Nothing clicked yet: fall back to the most-listed item so the panel is not empty.
+    const img = itemFromImagesCached();
+    if (img && img.id !== '0') return { id: img.id, source: `image x${img.votes}` };
+    return null;
+  }
+
+  ////  WEAV3R FETCH (+ per-item cache)  ////
+  // Shape: { listings: [ { price, quantity, player_id, player_name }, ... ] }
+  // Shared transport (top of file): limit=10, shared 429 cooldown, optional weav3r key.
+  function fetchWeav3r(itemId) {
+    return FLIPR_W3.listings(itemId);
+  }
+  const cache = new Map();
+  const CACHE_MAX_ITEMS = 40; // each entry holds ~100 listings; unbounded growth was a slow leak
+  let lastFetchAt = 0;
+  async function getListings(itemId) {
+    const c = cache.get(itemId);
+    if (c && Date.now() - c.at < CACHE_TTL_MS) return c; // cache hit: instant, no network, no throttle
+    // Global network throttle: if we hit weav3r too recently, hold off and let the
+    // caller retry on a later poll. This makes fast item-switching impossible to burst.
+    if (Date.now() - lastFetchAt < MIN_FETCH_GAP_MS) return { throttled: true };
+    lastFetchAt = Date.now();
+    const res = await fetchWeav3r(itemId);
+    if (res.cooldownMs) {
+      // Rate limited: keep showing the last good prices for this item if we have any,
+      // and make the error expire when the cooldown does so the panel retries then.
+      if (c && c.listings) return c;
+      const secs = Math.ceil(res.cooldownMs / 1000);
+      const err = { at: Date.now() - CACHE_TTL_MS + res.cooldownMs, error: `weav3r rate limit - retrying in ~${secs}s` };
+      cache.set(itemId, err);
+      return err;
+    }
+    const entry = { at: Date.now(), ...res };
+    // Evict the oldest entry once the cache is full (Map keeps insertion order), so a
+    // long browsing session cannot slowly eat memory.
+    if (cache.size >= CACHE_MAX_ITEMS) cache.delete(cache.keys().next().value);
+    cache.set(itemId, entry);
+    return entry;
+  }
+
+  // Live row-confirmation REMOVED (Torn Nov 2026 lockdown): this used to ask Torn whether
+  // weav3r's cheapest rows were still there (user/{id}/bazaar) and mark them live/gone.
+  // Torn now returns an EMPTY array for every player but the key owner, so the check could
+  // only ever no-op while spending one request per row. Rows are shown exactly as weav3r
+  // reports them, with their crawl age, so the user can judge freshness themselves.
+
+  ////  PANEL  ////
+  const money = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('en-US');
+
+  const style = document.createElement('style');
+  style.textContent = `
+    #flipr-bzr {
+      position: fixed; z-index: 999998; width: 280px;
+      background: var(--flipr-bg, #1c1c1c); color: var(--flipr-text, #eee); border: 1px solid var(--flipr-border, #3a3a3a); border-radius: 6px;
+      font: 12px/1.4 -apple-system, Segoe UI, Roboto, sans-serif;
+      box-shadow: var(--flipr-shadow, 0 6px 20px rgba(0,0,0,.5)); user-select: none;
+    }
+    #flipr-bzr .fp-head {
+      display: flex; align-items: center; gap: 6px; padding: 7px 9px;
+      background: var(--flipr-surface, #262626); border-bottom: 1px solid var(--flipr-border, #3a3a3a); border-radius: 6px 6px 0 0;
+      cursor: grab; touch-action: none;
+    }
+    #flipr-bzr .fp-head:active { cursor: grabbing; }
+    #flipr-bzr .fp-title { font-weight: 700; color: var(--flipr-accent, #7cc); flex: 1; white-space: nowrap; }
+    /* Bigger hit area: this button was small enough to miss, and a miss used to
+       collapse the panel. It is now roomier AND wrapped in .fp-actions below. */
+    #flipr-bzr .fp-btn { background: var(--flipr-btn, #3a3a3a); color: var(--flipr-text, #eee); border: 0; border-radius: 3px; cursor: pointer; padding: 4px 11px; font-size: 13px; line-height: 1; }
+    /* Refresh is the one control in this panel you actually press, so it gets a real
+       target instead of the same size as the decorative buttons. */
+    #flipr-bzr .fp-btn#fp-refresh { padding: 7px 16px; font-size: 18px; font-weight: 700; }
+    #flipr-bzr .fp-btn:hover { background: var(--flipr-btn-hover, #4a4a4a); }
+    /* Dead zone around the buttons: still drags the panel, never minimizes it. */
+    #flipr-bzr .fp-actions { display: inline-flex; align-items: center; padding: 3px 7px; }
+    #flipr-bzr .fp-head-mini { display: none; color: var(--flipr-accent, #7cc); font-weight: 700; font-size: 16px; }
+    #flipr-bzr .fp-toggle { color: var(--flipr-accent, #7cc); font-size: 12px; }
+    #flipr-bzr .fp-body { padding: 9px; }
+    /* Collapsed = a small round draggable button, same idea as FLIPR's panel. */
+    #flipr-bzr.fp-collapsed { width: 44px; height: 44px; border-radius: 50%; overflow: hidden; }
+    #flipr-bzr.fp-collapsed .fp-body { display: none; }
+    #flipr-bzr.fp-collapsed .fp-head { width: 100%; height: 100%; border-radius: 50%; justify-content: center; padding: 0; border-bottom: 0; }
+    #flipr-bzr.fp-collapsed .fp-head-full { display: none; }
+    #flipr-bzr.fp-collapsed .fp-head-mini { display: inline; }
+    #flipr-bzr .fp-item { font-weight: 700; margin-bottom: 2px; }
+    #flipr-bzr .fp-sub { color: var(--flipr-dim, #999); font-size: 11px; margin-bottom: 8px; }
+    #flipr-bzr .fp-row { display: flex; align-items: baseline; gap: 6px; padding: 3px 0; border-top: 1px solid var(--flipr-divider, #2a2a2a); }
+    #flipr-bzr .fp-row:first-child { border-top: 0; }
+    #flipr-bzr .fp-price { color: var(--flipr-profit, #6c6); font-weight: 700; white-space: nowrap; }
+    #flipr-bzr .fp-qty { color: var(--flipr-label, #bbb); white-space: nowrap; }
+    #flipr-bzr .fp-seller { color: #4aa3ff; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; text-align: right; }
+    #flipr-bzr .fp-seller:hover { text-decoration: underline; }
+    #flipr-bzr .fp-empty { color: var(--flipr-dim, #999); padding: 6px 0; }
+    #flipr-bzr .fp-hint { color: var(--flipr-faint, #8a8a8a); font-size: 10px; margin-top: 6px; }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+
+  const panel = document.createElement('div');
+  panel.id = 'flipr-bzr';
+  panel.style.display = 'none';
+  panel.innerHTML = `
+    <div class="fp-head">
+      <span class="fp-title fp-head-full">Bazaar Prices</span>
+      <span class="fp-head-mini" title="Bazaar Prices">B</span>
+      <span class="fp-actions fp-head-full"><button class="fp-btn" id="fp-refresh" title="Refresh now">&#8635;</button></span>
+      <span class="fp-toggle fp-head-full" title="Minimize">&#9662;</span>
+    </div>
+    <div class="fp-body">
+      <div class="fp-item" id="fp-item">Open an item on the Item Market</div>
+      <div class="fp-sub" id="fp-sub"></div>
+      <div id="fp-list"></div>
+      <div class="fp-hint">Cheapest bazaars for the item you are viewing. Buying from a bazaar skips Torn's 5% market tax. Data: weav3r.dev (W3B-opted-in bazaars only since Torn's Nov 2026 API change).</div>
+    </div>
+  `;
+  (document.body || document.documentElement).appendChild(panel);
+
+  const $ = (sel) => panel.querySelector(sel);
+  const itemEl = $('#fp-item');
+  const subEl = $('#fp-sub');
+  const listEl = $('#fp-list');
+  let bazaarDragging = false; // true while the user is dragging THIS panel (pauses auto-dock)
+
+  // ONE shared saved position (top-left corner) for BOTH the expanded panel and the
+  // collapsed button, so the panel always opens exactly where the button was left, and
+  // the button drops exactly where the panel was (the user wanted this; FLIPR keeps the
+  // two separate on purpose instead). Every apply re-clamps for the CURRENT size, so
+  // neither state can end up off-screen.
+  function clamp(top, left) {
+    const rect = panel.getBoundingClientRect();
+    const maxTop = Math.max(0, window.innerHeight - rect.height);
+    const maxLeft = Math.max(0, window.innerWidth - rect.width);
+    return { top: Math.min(Math.max(0, top), maxTop), left: Math.min(Math.max(0, left), maxLeft) };
+  }
+  function applyPos(top, left) {
+    const c = clamp(top, left);
+    panel.style.top = c.top + 'px';
+    panel.style.left = c.left + 'px';
+    panel.style.right = 'auto';
+    return c;
+  }
+  function savePos(top, left) {
+    try { localStorage.setItem(POS_KEY, JSON.stringify({ top, left })); } catch (e) { /* ignore */ }
+  }
+  function loadPos() {
+    try {
+      const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+      if (p && typeof p.top === 'number' && typeof p.left === 'number') return p;
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+  // Place the panel at its saved corner (or the default top-right), clamped for the
+  // size it is RIGHT NOW. Called after any collapse/expand and on resize.
+  function reflow() {
+    const p = loadPos();
+    if (!p) { panel.style.top = '90px'; panel.style.right = '12px'; panel.style.left = 'auto'; return; }
+    const c = applyPos(p.top, p.left);
+    savePos(c.top, c.left); // persist the clamped result so both states stay in agreement
+  }
+  function setCollapsed(state) {
+    panel.classList.toggle('fp-collapsed', state);
+    try { localStorage.setItem(COLLAPSED_KEY, state ? '1' : '0'); } catch (e) { /* ignore */ }
+    reflow(); // re-place at the SAME shared corner, re-clamped for the new size
+    avoidFliprOverlap();
+  }
+
+  // Keep this panel from overlapping the FLIPR panel. If the two share horizontal
+  // space AND overlap vertically, move this one clear: below FLIPR when it is the
+  // lower of the two, above FLIPR when it is the upper one. So opening a tall FLIPR
+  // tab (Profits with lots of sales, etc.) PUSHES the Bazaar panel down instead of
+  // hiding it behind FLIPR. Never runs mid-drag, and does nothing when the two are
+  // side by side or dragged far apart (no horizontal overlap = they are left alone).
+  const OVERLAP_GAP = 8;
+  function avoidFliprOverlap() {
+    if (bazaarDragging || panel.style.display === 'none') return;
+    const fp = document.getElementById('flipr-panel');
+    if (!fp) return;
+    const fr = fp.getBoundingClientRect();
+    const br = panel.getBoundingClientRect();
+    const horiz = br.left < fr.right && br.right > fr.left;
+    const vert = br.top < fr.bottom && br.bottom > fr.top;
+    if (!horiz || !vert) return;
+    const targetTop = br.top >= fr.top ? fr.bottom + OVERLAP_GAP : fr.top - br.height - OVERLAP_GAP;
+    const c = applyPos(targetTop, br.left);
+    savePos(c.top, c.left);
+  }
+
+  // Restore the collapsed state FIRST (so the size is right when we place it), then
+  // position at the saved shared corner. A resize/zoom can't strand it off-screen.
+  if (localStorage.getItem(COLLAPSED_KEY) === '1') panel.classList.add('fp-collapsed');
+  reflow();
+  window.addEventListener('resize', reflow);
+  window.addEventListener('resize', avoidFliprOverlap);
+  // Reposition the instant the FLIPR panel changes size (a tab opening tall content),
+  // so it can never grow down over the Bazaar panel.
+  const fliprEl = document.getElementById('flipr-panel');
+  if (fliprEl && typeof ResizeObserver === 'function') {
+    let rafPending = false;
+    new ResizeObserver(() => {
+      // Debounce to one run per animation frame, and defer OUT of the observer
+      // callback with rAF, so a burst of FLIPR re-renders on the live Item Market
+      // cannot pile up synchronous layout work (the "ResizeObserver loop" freeze).
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => { rafPending = false; avoidFliprOverlap(); });
+    }).observe(fliprEl);
+  }
+  avoidFliprOverlap();
+
+  $('#fp-refresh').addEventListener('click', () => {
+    const it = detectItem();
+    if (it) cache.delete(it.id);
+    lastRenderedId = null;
+    tick();
+  });
+
+  // Pointer drag + click-to-expand (a click on the collapsed round button expands it).
+  (function makeDraggable() {
+    const head = $('.fp-head');
+    let dragging = false;
+    let moved = false;
+    let suppressToggle = false;
+    let sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.fp-btn')) return; // buttons handle their own click
+      dragging = true;
+      bazaarDragging = true;
+      moved = false;
+      // A press in the buffer AROUND the buttons (.fp-actions) must never minimize:
+      // the refresh button is small and missing it by a few pixels used to collapse
+      // the panel. That zone still DRAGS, it just does not toggle on a click.
+      suppressToggle = !!e.target.closest('.fp-actions');
+      const rect = panel.getBoundingClientRect();
+      ox = rect.left; oy = rect.top; sx = e.clientX; sy = e.clientY;
+      panel.style.left = ox + 'px';
+      panel.style.top = oy + 'px';
+      panel.style.right = 'auto';
+      head.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    head.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - sx;
+      const dy = e.clientY - sy;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+      applyPos(oy + dy, ox + dx); // clamp LIVE, so it can never be dragged past the edge (like FLIPR)
+    });
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      bazaarDragging = false;
+      if (!moved) {
+        // A tap on the header (not a drag) toggles collapse both ways, same as
+        // clicking FLIPR's header - EXCEPT in the button buffer zone (see above),
+        // where a mis-aimed click should do nothing rather than minimize.
+        if (!suppressToggle) setCollapsed(!panel.classList.contains('fp-collapsed'));
+        return;
+      }
+      const rect = panel.getBoundingClientRect();
+      savePos(rect.top, rect.left); // already clamped live during the move
+      avoidFliprOverlap(); // if dropped on top of FLIPR, snap clear of it
+    };
+    head.addEventListener('pointerup', end);
+    head.addEventListener('pointercancel', end);
+  })();
+
+  ////  RENDER + MAIN LOOP  ////
+  function renderListings(itemId, entry) {
+    listEl.innerHTML = '';
+    if (entry.error) {
+      const d = document.createElement('div');
+      d.className = 'fp-empty';
+      d.textContent = `Could not load bazaar data (${entry.error}).`;
+      listEl.appendChild(d);
+      return;
+    }
+    // Anything Torn has confirmed sold is dropped outright - that is the whole point
+    // of verifying, so you stop clicking through to listings that no longer exist.
+    const rows = [...(entry.listings || [])]
+      .filter((l) => l.__verified !== 'gone')
+      .sort((a, b) => a.price - b.price)
+      .slice(0, MAX_ROWS);
+    // the cheapest row is the one you would act on, so its freshness heads the panel
+    lastCheckedAt = rows.length ? (Number(rows[0].last_checked) || 0) : 0;
+    if (!rows.length) {
+      const d = document.createElement('div');
+      d.className = 'fp-empty';
+      d.textContent = "No bazaar listings for this item on weav3r. Since Torn's Nov-2026 API lockdown weav3r only sees bazaars of players registered there who opted in, so coverage is thinner - this may not mean nobody is selling.";
+      listEl.appendChild(d);
+      return;
+    }
+    for (const l of rows) {
+      const row = document.createElement('div');
+      row.className = 'fp-row';
+      const price = document.createElement('span');
+      price.className = 'fp-price';
+      price.textContent = money(l.price);
+      const qty = document.createElement('span');
+      qty.className = 'fp-qty';
+      qty.textContent = `x${Number(l.quantity).toLocaleString('en-US')}`;
+      const seller = document.createElement('a');
+      seller.className = 'fp-seller';
+      seller.textContent = l.player_name || `#${l.player_id}`;
+      const rowAge = ageOf(Number(l.last_checked) || 0);
+      seller.title = `Open ${l.player_name || l.player_id}'s bazaar`
+        + (rowAge ? ` - weav3r last checked it ${rowAge} ago` : '')
+        + (l.__verified === 'live' ? ' - CONFIRMED live with Torn just now' : '');
+      // a confirmed row is worth acting on immediately; unverified ones are not marked
+      if (l.__verified === 'live') price.style.textShadow = '0 0 6px rgba(110,204,110,.9)';
+      seller.target = '_blank';
+      seller.rel = 'noopener';
+      seller.href = `https://www.torn.com/bazaar.php?userId=${l.player_id}&highlightItem=${itemId}#/`;
+      row.appendChild(price);
+      row.appendChild(qty);
+      row.appendChild(seller);
+      listEl.appendChild(row);
+    }
+  }
+
+  let lastRenderedId = null;
+  let lastRenderedAt = 0;  // when the on-screen numbers were fetched
+  let lastCount = 0;       // how many listings that fetch returned
+  let lastCheckedAt = 0;   // weav3r's last_checked for the CHEAPEST listing on screen
+
+  // Turn an epoch-seconds stamp into a short age like '39s' or '2m 10s'.
+  function ageOf(epochSecs) {
+    if (!epochSecs) return '';
+    const secs = Math.max(0, Math.round(Date.now() / 1000 - epochSecs));
+    if (secs < 90) return secs + 's';
+    return Math.floor(secs / 60) + 'm ' + (secs % 60) + 's';
+  }
+
+  // How stale the data is. NB: do NOT use weav3r's generated_at - that is just when
+  // the response was built, so it always reads ~0 and tells you nothing (two probe
+  // runs 307s apart had generated_at 306s apart). last_checked is when weav3r
+  // actually re-verified that bazaar, which is the number that matters.
+  function dataAgeLabel() {
+    const a = ageOf(lastCheckedAt);
+    return a ? 'checked ' + a + ' ago' : '';
+  }
+  let inFlight = false;
+
+  async function tick() {
+    if (!isItemMarketPage() || !bzrEnabled()) { panel.style.display = 'none'; return; }
+    panel.style.display = '';
+
+    const it = detectItem();
+    if (!it) {
+      itemEl.textContent = 'No item detected';
+      subEl.textContent = 'Click an item on the Item Market to see its bazaar prices.';
+      if (lastRenderedId !== 'none') { listEl.innerHTML = ''; lastRenderedId = 'none'; }
+      return;
+    }
+    if (inFlight) return;
+
+    if (it.id === lastRenderedId) {
+      // Same item still on screen. Past the refresh window, drop the cached copy and
+      // fall through to re-fetch; otherwise just keep the age label counting up so it
+      // is obvious how fresh these prices are.
+      if (Date.now() - lastRenderedAt >= AUTO_REFRESH_MS) {
+        cache.delete(it.id);
+        lastRenderedId = null;
+      } else {
+        subEl.textContent = `via ${it.source} - ${lastCount} listing(s) - ${dataAgeLabel()}`;
+        return;
+      }
+    }
+
+    inFlight = true;
+    const name = nameForId(it.id); // DOM lookup only here, when the item actually changed
+    itemEl.textContent = name ? `${name} (#${it.id})` : `Item #${it.id}`;
+    subEl.textContent = `via ${it.source} - loading...`;
+    try {
+      const entry = await getListings(it.id);
+      // Throttled: the global gap has not elapsed. Leave lastRenderedId unset so the
+      // next poll retries once the gap passes, and show that we are holding, not stuck.
+      if (entry.throttled) { subEl.textContent = `via ${it.source} - waiting...`; return; }
+      const now = detectItem();
+      if (!now || now.id !== it.id) return;
+      renderListings(it.id, entry);
+      // (Live Torn confirmation of the top rows removed Nov 2026 - see the note where
+      // verifyTopListings used to live. weav3r rows now stand on their own crawl age.)
+      const count = entry.listings ? entry.listings.length : 0;
+      subEl.textContent = entry.error ? `via ${it.source}` : `via ${it.source} - ${count} listing(s) - ${dataAgeLabel()}`;
+      lastRenderedId = it.id;
+      lastRenderedAt = Date.now();
+      lastCount = count;
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  // Staggered start, same reasoning as the log poll: let the page finish first.
+  setTimeout(() => { tick(); setInterval(tick, POLL_MS); }, 2500);
+  log('FLIPR Bazaar add-on loaded');
 })();
