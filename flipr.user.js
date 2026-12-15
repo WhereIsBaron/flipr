@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.4
+// @version      2.62.5
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.4';
+  const SCRIPT_VERSION = '2.62.5';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -482,6 +482,10 @@ const FLIPR_W3 = (() => {
     let s = '';
     try {
       s = JSON.stringify(value);
+      // Nothing changed: no write, no cloud stamp, no push. Many callers save after a mere
+      // look (renders, merges, polls that found nothing); each one used to restamp the data
+      // as newly changed and schedule a cloud push of the whole snapshot.
+      if (Store.get(key, null) === s) return true;
       Store.set(key, s);
     } catch (e) {
       // Storage full: free caches FLIPR can rebuild and retry this one write. If that
@@ -2568,7 +2572,9 @@ const FLIPR_W3 = (() => {
     // most once per window. Desktop is unchanged - it pulls on every load as
     // before, so cross-device freshness there is untouched; the local-first
     // load path is instant either way.
-    if (isPDA()) {
+    // Big accounts too: every Torn page load would otherwise download and compare a multi-MB
+    // cloud copy. Local data is the fast path either way.
+    if (isPDA() || String(Store.get(STORAGE_KEY, '') || '').length > 300000) {
       const lastSync = Number(cloudLoadMeta().lastSyncAt || 0);
       if (lastSync && (Date.now() - lastSync) < CLOUD_PULL_MIN_INTERVAL_MS) return;
     }
