@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.62.1
+// @version      2.62.2
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.62.1';
+  const SCRIPT_VERSION = '2.62.2';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -1650,6 +1650,8 @@ const FLIPR_W3 = (() => {
   // CLOUD_SYNC_KEYS, and out of the debug export on purpose.
   let cloudAuth = null;
   let cloudIdToken = null, cloudIdTokenExpiry = 0, cloudPushTimer = null, cloudBusy = false;
+  // Size of the last snapshot and when the last push fired: a big account is pushed less often (see cloudPushSoon).
+  let cloudLastSnapChars = 0, cloudLastPushAt = 0;
   const cloudLoadAuth = () => {
     if (cloudAuth) return cloudAuth;
     try { const raw = Store.get(CLOUD_AUTH_KEY, ''); cloudAuth = raw ? JSON.parse(raw) : null; } catch (e) { cloudAuth = null; }
@@ -2450,6 +2452,7 @@ const FLIPR_W3 = (() => {
         }
       }
       const snap = cloudBuildSnapshot();
+      cloudLastSnapChars = Object.values(snap).reduce((t, v) => t + v.length, 0);
       if (cloud && !meta.replace && Object.keys(snap).every((k) => snap[k] === cloud.data[k])) {
         cloudSaveBase(snap, [], cloud.updateTime, a.uid);
         const idle = { ...cloudLoadMeta(), lastSyncAt: Date.now() };
@@ -2501,9 +2504,17 @@ const FLIPR_W3 = (() => {
   function cloudPushSoon() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
     if (cloudPushTimer) clearTimeout(cloudPushTimer);
+    // Every push re-reads, compares and re-writes the WHOLE snapshot on the page's main
+    // thread. A heavy trader's is several MB and their saves never stop, so 4 s after each
+    // save froze the page (player report, 3.5k lots, fixed by turning sync off). Past
+    // ~400 KB: wait at least 30 s and keep 2 min between pushes. Data is safe locally
+    // meanwhile and still pushed on the next load if the tab closes first.
+    let delay = CLOUD_PUSH_DEBOUNCE_MS;
+    if (cloudLastSnapChars > 400000) delay = Math.max(30000, cloudLastPushAt + 120000 - Date.now());
     cloudPushTimer = setTimeout(() => {
+      cloudLastPushAt = Date.now();
       cloudSync(true).catch((e) => log('cloud push failed', e));
-    }, CLOUD_PUSH_DEBOUNCE_MS);
+    }, delay);
   }
   // The hook every saver calls. Stamps this device's data as freshly changed (so
   // newest-wins favors it) and schedules a debounced push.
