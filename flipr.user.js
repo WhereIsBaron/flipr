@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.60.0
+// @version      2.60.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.60.0';
+  const SCRIPT_VERSION = '2.60.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -12783,10 +12783,10 @@ yasukuni sword|65|70|49|54
     #flipr-bzr.fp-docked.fp-collapsed { display: none; }
     #flipr-bzr-dock-btn { display: inline-flex; align-items: center; justify-content: center;
       box-sizing: border-box; width: 24px; height: 24px; padding: 0; border-radius: 4px;
-      background: #2f8f5b; color: #fff; border: 1px solid #24704a; box-shadow: none;
+      background: linear-gradient(180deg, #4fb583 0%, #2f8f5b 50%, #24704a 100%); color: #fff; border: 1px solid #1a5738; box-shadow: none; text-shadow: 0 1px 0 rgba(0,0,0,0.5);
       font-weight: bold; font-size: 14px; line-height: 1; text-indent: 0; cursor: pointer;
       user-select: none; vertical-align: middle; }
-    #flipr-bzr-dock-btn:hover { background: #38a569; color: #fff; }
+    #flipr-bzr-dock-btn:hover { background: linear-gradient(180deg, #5fc695 0%, #38a569 50%, #2b7f54 100%); color: #fff; }
   `;
   (document.head || document.documentElement).appendChild(style);
 
@@ -13058,7 +13058,6 @@ yasukuni sword|65|70|49|54
       });
     }
     b.title = isItemMarketPage() ? 'Bazaar Prices - open/close' : 'Bazaar Prices (opens on the Item Market)';
-    b.style.opacity = isItemMarketPage() ? '' : '0.5';
     if (f.style.width) { b.style.width = f.style.width; b.style.height = f.style.height; }
     if (f.nextElementSibling !== b) f.after(b);
   }
