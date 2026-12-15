@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.56.17
+// @version      2.56.18
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -76,7 +76,7 @@
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.56.17';
+  const SCRIPT_VERSION = '2.56.18';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -3907,7 +3907,8 @@
   // holdings array back (a partial take edits a lot in place, so a per-lot undo
   // would have nothing to re-add).
   function applyInventoryCleanup() {
-    const plan = (inventoryCheckResult && inventoryCheckResult.plan) || [];
+    const r = inventoryCheckResult;
+    const plan = ((r && r.plan) || []).filter((p) => !r.picked || r.picked.has(p.lotId));
     if (!plan.length) return 0;
     const before = JSON.parse(JSON.stringify(lots));
     let units = 0;
@@ -5724,35 +5725,68 @@
         : `Holdings match your inventory (${r.readCats.length} categories read).${missed}`;
       return;
     }
-    const units = r.plan.reduce((s, p) => s + p.qty, 0);
-    const cost = r.plan.reduce((s, p) => s + p.cost, 0);
+    const allUnits = r.plan.reduce((s, p) => s + p.qty, 0);
+    const allCost = r.plan.reduce((s, p) => s + p.cost, 0);
     inventoryStatusEl.textContent = isPage
-      ? `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found on the Items page (${r.names} item type${r.names === 1 ? '' : 's'} seen).`
-      : `${units} unit${units === 1 ? '' : 's'} worth ${money(cost)} not found in inventory (${r.readCats.length} categories read).${missed}`;
+      ? `${allUnits} unit${allUnits === 1 ? '' : 's'} worth ${money(allCost)} not found on the Items page (${r.names} item type${r.names === 1 ? '' : 's'} seen).`
+      : `${allUnits} unit${allUnits === 1 ? '' : 's'} worth ${money(allCost)} not found in inventory (${r.readCats.length} categories read).${missed}`;
+    // Every lot is listed with a tick box, ticked by default; the remove button
+    // only takes what is still ticked, so listed items can be left alone.
+    if (!r.picked) r.picked = new Set(r.plan.map((p) => p.lotId));
     const rows = r.plan.slice().sort((a, b) => b.cost - a.cost);
-    for (const p of rows.slice(0, 12)) {
-      const d = document.createElement('div');
-      d.textContent = `${p.qty}\u00D7 ${p.itemName} - ${money(p.cost)}`;
-      inventoryListEl.appendChild(d);
-    }
-    if (rows.length > 12) {
-      const d = document.createElement('div');
-      d.textContent = `...and ${rows.length - 12} more lot${rows.length - 12 === 1 ? '' : 's'}`;
-      inventoryListEl.appendChild(d);
-    }
     const note = document.createElement('div');
-    note.textContent = 'These may be listed, in a trade or in a display case - remove only what you know is gone.';
+    note.textContent = 'These may be listed, in a trade or in a display case - untick anything you still have, then remove the rest.';
     inventoryListEl.appendChild(note);
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'flipr-btn';
-    removeBtn.textContent = `Remove ${units} unit${units === 1 ? '' : 's'} from Holdings`;
+    const refreshRemove = () => {
+      const sel = r.plan.filter((p) => r.picked.has(p.lotId));
+      const u = sel.reduce((s, p) => s + p.qty, 0);
+      removeBtn.textContent = `Remove ${u} unit${u === 1 ? '' : 's'} from Holdings`;
+      removeBtn.disabled = !u;
+    };
+    const tools = document.createElement('div');
+    for (const [label, on] of [['Select all', true], ['Select none', false]]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'flipr-btn';
+      b.textContent = label;
+      b.addEventListener('click', () => {
+        r.picked = new Set(on ? r.plan.map((p) => p.lotId) : []);
+        renderInventoryCheck();
+      });
+      tools.appendChild(b);
+    }
+    inventoryListEl.appendChild(tools);
+    const box = document.createElement('div');
+    box.style.cssText = 'max-height:260px;overflow-y:auto;';
+    for (const p of rows) {
+      const lab = document.createElement('label');
+      lab.style.cssText = 'display:block;cursor:pointer;';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = r.picked.has(p.lotId);
+      cb.addEventListener('change', () => {
+        if (cb.checked) r.picked.add(p.lotId); else r.picked.delete(p.lotId);
+        refreshRemove();
+      });
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(` ${p.qty}\u00D7 ${p.itemName} - ${money(p.cost)}`));
+      box.appendChild(lab);
+    }
+    inventoryListEl.appendChild(box);
     removeBtn.addEventListener('click', () => {
-      if (!confirm(`Remove ${units} unit${units === 1 ? '' : 's'} (${money(cost)}) from Holdings?\n\nOnly if you know they are gone: listed items, trades in progress and display cases are not in your inventory either.`)) return;
+      const sel = r.plan.filter((p) => r.picked.has(p.lotId));
+      const u = sel.reduce((s, p) => s + p.qty, 0);
+      const c = sel.reduce((s, p) => s + p.cost, 0);
+      if (!u) return;
+      if (!confirm(`Remove ${u} unit${u === 1 ? '' : 's'} (${money(c)}) from Holdings?\n\nOnly if you know they are gone: listed items, trades in progress and display cases are not in your inventory either.`)) return;
       applyInventoryCleanup();
       inventoryCheckResult = null;
       renderInventoryCheck();
     });
+    refreshRemove();
     inventoryListEl.appendChild(removeBtn);
   }
   if (inventoryBtn) inventoryBtn.addEventListener('click', async () => {
