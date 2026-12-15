@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.58.0
+// @version      2.59.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.58.0';
+  const SCRIPT_VERSION = '2.59.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -5226,7 +5226,7 @@ const FLIPR_W3 = (() => {
               </select>
             </label>
           </div>
-          <div class="flipr-hint">For trades with several item types or an item-for-item swap. Splits the money across the items using that player's weav3r prices. Only the pricelist owner's player ID is sent to weav3r.dev; the prices are their buy prices, so check them if they look off.</div>
+          <div class="flipr-hint">For trades with several item types or an item-for-item swap. Splits the money across the items using that player's weav3r prices, and shows those prices on the pending trade page. Only the pricelist owner's player ID is sent to weav3r.dev; the prices are their buy prices, so check them if they look off.</div>
         </div>
         <div class="flipr-section">
           <h4>Launcher</h4>
@@ -9613,15 +9613,19 @@ yasukuni sword|65|70|49|54
       const pick = (mode, id) => done({ mode, id, remember: !!(remember && remember.checked) && mode !== 'custom' });
       if (info.selfId) btn('My pricelist (' + info.selfId + ')', () => pick('self', info.selfId));
       if (info.partnerId) btn((info.partnerName || 'Trade partner') + "'s pricelist (" + info.partnerId + ')', () => pick('partner', info.partnerId));
-      const row = add('div', '', 'display:flex;gap:6px;margin:4px 0;');
-      const inp = document.createElement('input');
-      inp.type = 'text'; inp.inputMode = 'numeric'; inp.placeholder = 'Another player ID';
-      inp.style.cssText = 'flex:1;padding:6px;background:#111;color:#eee;border:1px solid #444;border-radius:4px;';
-      const go = document.createElement('button');
-      go.type = 'button'; go.textContent = 'Use';
-      go.style.cssText = 'padding:6px 12px;background:#3a3a3a;color:#eee;border:0;border-radius:4px;cursor:pointer;';
-      go.addEventListener('click', () => { const v = inp.value.trim(); if (/^\d{1,10}$/.test(v)) pick('custom', v); else inp.style.borderColor = '#c55'; });
-      row.appendChild(inp); row.appendChild(go);
+      const idRow = (placeholder, onUse) => {
+        const r = add('div', '', 'display:flex;gap:6px;margin:4px 0;');
+        const i = document.createElement('input');
+        i.type = 'text'; i.inputMode = 'numeric'; i.placeholder = placeholder;
+        i.style.cssText = 'flex:1;padding:6px;background:#111;color:#eee;border:1px solid #444;border-radius:4px;';
+        const g = document.createElement('button');
+        g.type = 'button'; g.textContent = 'Use';
+        g.style.cssText = 'padding:6px 12px;background:#3a3a3a;color:#eee;border:0;border-radius:4px;cursor:pointer;';
+        g.addEventListener('click', () => { const v = i.value.trim(); if (/^\d{1,10}$/.test(v)) onUse(v); else i.style.borderColor = '#c55'; });
+        r.appendChild(i); r.appendChild(g);
+      };
+      if (!info.partnerId) idRow((info.partnerName || 'Partner') + "'s player ID", (v) => { if (info.partnerName) savePartnerId(info.partnerName, v); pick('partner', v); });
+      idRow('Another player ID', (v) => pick('custom', v));
       const lab = add('label', '', 'display:block;margin:8px 0 4px;color:#bbb;');
       remember = document.createElement('input');
       remember.type = 'checkbox';
@@ -9631,6 +9635,132 @@ yasukuni sword|65|70|49|54
       wrap.appendChild(box);
       (document.body || document.documentElement).appendChild(wrap);
     });
+  }
+
+  // Torn's pending-trade page has no profile link for the partner, so a typed ID is
+  // remembered per name (local only).
+  const TRADE_PARTNERS_KEY = 'flipr_trade_partners_v1';
+  function savedPartnerId(name) {
+    const m = readJSON(TRADE_PARTNERS_KEY, {});
+    return (m && m[normalize(name)]) || null;
+  }
+  function savePartnerId(name, id) {
+    const m = readJSON(TRADE_PARTNERS_KEY, {});
+    const o = m && typeof m === 'object' && !Array.isArray(m) ? m : {};
+    o[normalize(name)] = String(id);
+    writeJSON(TRADE_PARTNERS_KEY, o);
+  }
+  // One trade row's text ("Ammonia x1 $2,130", "10x Xanax", "Sumo Doll") -> { name, qty },
+  // or null for money / empty / summary lines. Pure.
+  function tradeRowItem(text) {
+    const t = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!t || /in trade$/i.test(t) || /^no (money|items|properties)/i.test(t) || /(?:hide|show) item values/i.test(t) || /^total value\b/i.test(t)) return null;
+    const core = t.replace(/\s*\$[\d,]+(?:\.\d+)?$/, '').trim();
+    let m = core.match(/^(.+?)\s*x\s*([\d,]+)$/i);
+    if (m) return { name: m[1].trim(), qty: Number(m[2].replace(/,/g, '')) || 1 };
+    m = core.match(/^([\d,]+)\s*x\s+(.+)$/i);
+    if (m) return { name: m[2].trim(), qty: Number(m[1].replace(/,/g, '')) || 1 };
+    return core ? { name: core, qty: 1 } : null;
+  }
+
+  // Pricelist prices on the PENDING trade page (trade.php#/step=view): a small tag after
+  // each item and a total under each side. It only writes when the text changed, so
+  // the page observer that calls this cannot loop on its own edits.
+  let w3Page = { id: null, items: null, busy: false, err: null };
+  let w3BarDismissed = false;
+  function annotateTradePage() {
+    if (!/\/trade\.php/i.test(location.pathname) || !/step=view\b/i.test(location.hash)) return;
+    const mode = settings.tradePricelist;
+    const cont = document.querySelector('.trade-cont');
+    if (!cont || mode === 'off' || /the trade was accepted by/i.test(cont.textContent || '')) return;
+    const heading = (cont.textContent || '').match(/Trade between\s+(\S+)\s+&\s+(\S+)/i);
+    const self = getSelfIdentity();
+    const cols = [cont.querySelector('.user.left'), cont.querySelector('.user.right')];
+    if (!heading || !self || !self.name || !cols[0] || !cols[1]) return;
+    const headName = (u) => {
+      const h = u.querySelector('.title-black');
+      return h ? h.textContent.replace(/\s+/g, ' ').replace(/\s*(?:hide|show) item values\s*$/i, '').trim() : '';
+    };
+    const meCol = cols.find((u) => normalize(headName(u)) === normalize(self.name));
+    const themCol = cols.find((u) => u !== meCol);
+    if (!meCol || !themCol) return;
+    const partnerName = headName(themCol);
+    const link = themCol.querySelector('a[href*="XID="]');
+    const lm = link && (link.getAttribute('href') || '').match(/XID=(\d+)/);
+    const partnerId = (lm && lm[1]) || savedPartnerId(partnerName);
+    const id = mode === 'self' ? self.id : mode === 'partner' ? partnerId : null;
+    let bar = cont.querySelector('[data-flipr-w3-bar]');
+    if (!id) {
+      if (w3BarDismissed) { if (bar) bar.remove(); return; }
+      if (bar && bar.getAttribute('data-k') === mode + '|' + partnerName + '|' + !!partnerId) return;
+      if (bar) bar.remove();
+      bar = document.createElement('div');
+      bar.setAttribute('data-flipr-w3-bar', '1');
+      bar.setAttribute('data-k', mode + '|' + partnerName + '|' + !!partnerId);
+      bar.style.cssText = 'margin:8px 0;padding:8px 10px;background:#1c1c1c;color:#eee;border:1px solid #3a3a3a;border-radius:6px;font-size:12px;';
+      const say = document.createElement('div');
+      say.textContent = 'FLIPR: show weav3r pricelist prices on this trade? Only the pricelist owner\'s player ID is sent to weav3r.dev.';
+      bar.appendChild(say);
+      const choose = (m) => { settings.tradePricelist = m; saveSettings(settings); const sel = document.getElementById('flipr-trade-pricelist'); if (sel) sel.value = m; bar.remove(); annotateTradePage(); };
+      const b = (label, fn) => { const x = document.createElement('button'); x.type = 'button'; x.textContent = label; x.style.cssText = 'margin:6px 6px 0 0;padding:4px 10px;background:#3a3a3a;color:#eee;border:0;border-radius:4px;cursor:pointer;'; x.addEventListener('click', fn); bar.appendChild(x); };
+      if (self.id) b('My pricelist', () => choose('self'));
+      if (partnerId) b(partnerName + "'s pricelist", () => choose('partner'));
+      else b(partnerName + "'s pricelist (enter ID)", () => {
+        const v = String(window.prompt('Torn player ID of ' + partnerName + ' (the number in their profile link):') || '').trim();
+        if (/^\d{1,10}$/.test(v)) { savePartnerId(partnerName, v); choose('partner'); }
+      });
+      b('Not now', () => { w3BarDismissed = true; bar.remove(); });
+      b('Never', () => choose('off'));
+      cont.appendChild(bar);
+      return;
+    }
+    if (bar) bar.remove();
+    if (w3Page.id !== id) w3Page = { id, items: null, busy: false, err: null };
+    if (!w3Page.items) {
+      if (!w3Page.busy) {
+        w3Page.busy = true;
+        FLIPR_W3.pricelist(id).then((r) => {
+          w3Page.items = r.items || [];
+          w3Page.err = r.error || null;
+          w3Page.busy = false;
+          annotateTradePage();
+        }).catch(() => { w3Page.items = []; w3Page.busy = false; });
+      }
+      return;
+    }
+    for (const col of cols) {
+      let total = 0, unlisted = 0, rows = 0;
+      for (const nameEl of col.querySelectorAll('.cont .name')) {
+        const c = nameEl.cloneNode(true);
+        c.querySelectorAll('[data-flipr-w3]').forEach((e) => e.remove());
+        const it = tradeRowItem(c.textContent);
+        if (!it) continue;
+        rows += 1;
+        if (w3Page.err) continue; // list unavailable: only the total line says so, never a row of "not listed"
+        const unit = pricelistUnit(w3Page.items, it.name, it.qty);
+        if (unit == null) unlisted += 1; else total += unit * it.qty;
+        const text = unit == null ? 'w3: not listed' : 'w3 ' + money(unit * it.qty);
+        let tag = nameEl.querySelector('[data-flipr-w3="row"]');
+        if (!tag) {
+          tag = document.createElement('span');
+          tag.setAttribute('data-flipr-w3', 'row');
+          tag.style.cssText = 'margin-left:6px;color:#8bd;font-size:11px;';
+          nameEl.appendChild(tag);
+        }
+        if (tag.textContent !== text) tag.textContent = text;
+      }
+      let sum = col.querySelector('[data-flipr-w3="total"]');
+      if (!rows) { if (sum) sum.remove(); continue; }
+      if (!sum) {
+        sum = document.createElement('div');
+        sum.setAttribute('data-flipr-w3', 'total');
+        sum.style.cssText = 'color:#8bd;font-size:12px;padding:4px 0;';
+        col.appendChild(sum);
+      }
+      const st = w3Page.err ? 'weav3r pricelist unavailable (' + w3Page.err + ')'
+        : 'weav3r pricelist (' + id + ') total ' + money(total) + (unlisted ? ' - ' + unlisted + ' not listed' : '');
+      if (sum.textContent !== st) sum.textContent = st;
+    }
   }
 
   const tradePricing = new Set(); // trade ids being priced, or already tried this page load
@@ -9932,6 +10062,7 @@ yasukuni sword|65|70|49|54
         const m = (a.getAttribute('href') || '').match(/XID=(\d+)/);
         if (m) { partnerId = m[1]; break; }
       }
+      if (!partnerId) partnerId = savedPartnerId(theirs.name);
       if (tryPricelistTrade(tradeId, mine, theirs, { partnerId, selfId: self.id || null })) return;
     }
 
@@ -9960,6 +10091,7 @@ yasukuni sword|65|70|49|54
     setTimeout(() => {
       tradeScanScheduled = false;
       try { readTradeLog(); } catch (e) { log('readTradeLog failed', e); }
+      try { annotateTradePage(); } catch (e) { Diag.error('annotateTradePage', e); }
     }, 400);
   }
 
