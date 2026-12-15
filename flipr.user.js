@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.59.0
+// @version      2.60.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.59.0';
+  const SCRIPT_VERSION = '2.60.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -12778,6 +12778,15 @@ yasukuni sword|65|70|49|54
     #flipr-bzr .fp-seller:hover { text-decoration: underline; }
     #flipr-bzr .fp-empty { color: var(--flipr-dim, #999); padding: 6px 0; }
     #flipr-bzr .fp-hint { color: var(--flipr-faint, #8a8a8a); font-size: 10px; margin-top: 6px; }
+    /* Docked (FLIPR is in Torn's bottom bar): "closed" hides the panel and the B button
+       beside FLIPR's F button opens it, instead of the floating round puck. */
+    #flipr-bzr.fp-docked.fp-collapsed { display: none; }
+    #flipr-bzr-dock-btn { display: inline-flex; align-items: center; justify-content: center;
+      box-sizing: border-box; width: 24px; height: 24px; padding: 0; border-radius: 4px;
+      background: #2f8f5b; color: #fff; border: 1px solid #24704a; box-shadow: none;
+      font-weight: bold; font-size: 14px; line-height: 1; text-indent: 0; cursor: pointer;
+      user-select: none; vertical-align: middle; }
+    #flipr-bzr-dock-btn:hover { background: #38a569; color: #fff; }
   `;
   (document.head || document.documentElement).appendChild(style);
 
@@ -13025,7 +13034,37 @@ yasukuni sword|65|70|49|54
   }
   let inFlight = false;
 
+  // Always together with FLIPR's dock: when FLIPR sits in Torn's bottom bar (its F
+  // button exists), a B button sits right after it and opens/closes this panel. It
+  // follows F if F is dragged to another slot. Not docked -> no button, the floating
+  // panel and puck behave as before. DOM-only, runs every tick (cheap).
+  function syncDock() {
+    const f = document.getElementById('flipr-dock-btn');
+    let b = document.getElementById('flipr-bzr-dock-btn');
+    const want = !!(f && f.parentNode) && bzrEnabled();
+    panel.classList.toggle('fp-docked', want);
+    if (!want) { if (b) b.remove(); return; }
+    if (!b) {
+      b = document.createElement('button');
+      b.id = 'flipr-bzr-dock-btn';
+      b.type = 'button';
+      b.className = f.className; // same bar-button styling and hit area as F
+      b.textContent = 'B';
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!isItemMarketPage()) return; // nothing to show off the Item Market
+        setCollapsed(!panel.classList.contains('fp-collapsed'));
+      });
+    }
+    b.title = isItemMarketPage() ? 'Bazaar Prices - open/close' : 'Bazaar Prices (opens on the Item Market)';
+    b.style.opacity = isItemMarketPage() ? '' : '0.5';
+    if (f.style.width) { b.style.width = f.style.width; b.style.height = f.style.height; }
+    if (f.nextElementSibling !== b) f.after(b);
+  }
+
   async function tick() {
+    try { syncDock(); } catch (e) { log('syncDock failed', e); }
     if (!isItemMarketPage() || !bzrEnabled()) { panel.style.display = 'none'; return; }
     panel.style.display = '';
 
