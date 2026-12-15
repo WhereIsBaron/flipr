@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.61.1
+// @version      2.61.2
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.61.1';
+  const SCRIPT_VERSION = '2.61.2';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -9791,12 +9791,12 @@ yasukuni sword|65|70|49|54
           rv = document.createElement('span');
           rv.setAttribute('data-flipr-w3', 'revert');
           rv.textContent = '\u21BA';
-          rv.title = 'Put this item back to the pricelist price';
+          rv.setAttribute('aria-label', 'Put this item back to the pricelist price');
           rv.style.cssText = 'margin-left:4px;font-size:12px;color:#e8b44a;cursor:pointer;';
           rv.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); setTradeEdit(tm, nk, null); annotateTradePage(); });
           tag.after(rv);
         } else if (hand == null && rv) rv.remove();
-        tag.title = (unit == null ? 'Not on the pricelist. ' : money(unit) + ' each. ') + 'Click to set your own price for this trade.';
+        tag.setAttribute('aria-label', (unit == null ? 'Not on the pricelist. ' : money(unit) + ' each. ') + 'Click to set your own price for this trade.');
       }
       let sum = col.querySelector('[data-flipr-w3="total"]');
       if (!rows) { if (sum) sum.remove(); continue; }
@@ -9837,7 +9837,7 @@ yasukuni sword|65|70|49|54
     tag.textContent = '';
     const inp = document.createElement('input');
     inp.type = 'text'; inp.inputMode = 'numeric'; inp.value = String(cur);
-    inp.title = 'Price per item. Enter = save, Esc = cancel, empty = use the pricelist.';
+    inp.placeholder = 'price each';
     inp.style.cssText = 'width:84px;padding:1px 4px;font-size:11px;background:#111;color:#eee;border:1px solid #666;border-radius:3px;';
     tag.appendChild(inp);
     inp.focus(); inp.select();
