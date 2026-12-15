@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.60.1
+// @version      2.61.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.60.1';
+  const SCRIPT_VERSION = '2.61.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -6744,7 +6744,8 @@ const FLIPR_W3 = (() => {
         const metaText = (fee > 0
           ? `${money(entry.unitCost)} ${costLabel} \u00B7 b/e ${money(breakeven(entry.unitCost, fee))}`
           : `${money(entry.unitCost)} ${costLabel}`)
-          + formatStats(entry.stats);
+          + formatStats(entry.stats)
+          + (!entry.isLump && Number(entry.w3) > 0 ? ' \u00B7 w3 ' + money(entry.w3) : '');
 
         // Name and the "\u00D7N" count are separate children so ONLY the count is
         // click-to-edit - clicking the item name does nothing, matching the price
@@ -9575,7 +9576,7 @@ yasukuni sword|65|70|49|54
     const buys = [], sales = [];
     if (kind === 'buy') {
       const k = mine.money / value(got);
-      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit * k });
+      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit * k, w3: r.unit });
     } else if (kind === 'sell') {
       const k = theirs.money / value(gave);
       let left = theirs.money;
@@ -9586,7 +9587,7 @@ yasukuni sword|65|70|49|54
       });
     } else {
       for (const r of gave) sales.push({ name: r.name, qty: r.qty, proceeds: r.qty * r.unit });
-      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit });
+      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit, w3: r.unit });
     }
     return { kind, buys, sales };
   }
@@ -9663,6 +9664,32 @@ yasukuni sword|65|70|49|54
     return core ? { name: core, qty: 1 } : null;
   }
 
+  // The prices the pending trade page showed (pricelist or hand-edited), kept per trade
+  // id so the completed trade is booked with exactly those. { items:{norm:{name,unit,edited}},
+  // edits:{norm:unit}, src, at }. Capped; local only.
+  const TRADE_PRICES_KEY = 'flipr_trade_prices_v1';
+  function loadTradeSnaps() {
+    const m = readJSON(TRADE_PRICES_KEY, {});
+    return m && typeof m === 'object' && !Array.isArray(m) ? m : {};
+  }
+  function loadTradeSnap(tradeId) {
+    const x = loadTradeSnaps()[String(tradeId)];
+    return x && x.items && Object.keys(x.items).length ? x : null;
+  }
+  function saveTradeSnap(tradeId, snap) {
+    const m = loadTradeSnaps();
+    const key = String(tradeId);
+    if (m[key] && JSON.stringify({ i: m[key].items, e: m[key].edits, s: m[key].src }) === JSON.stringify({ i: snap.items, e: snap.edits, s: snap.src })) return;
+    m[key] = Object.assign({}, snap, { at: Date.now() });
+    const keys = Object.keys(m).sort((a, b) => (m[a].at || 0) - (m[b].at || 0));
+    while (keys.length > 40) delete m[keys.shift()];
+    writeJSON(TRADE_PRICES_KEY, m);
+  }
+  function parsePriceInput(v) {
+    const n = Number(String(v || '').replace(/[$,\s]/g, ''));
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+  }
+
   // Pricelist prices on the PENDING trade page (trade.php#/step=view): a small tag after
   // each item and a total under each side. It only writes when the text changed, so
   // the page observer that calls this cannot loop on its own edits.
@@ -9728,39 +9755,92 @@ yasukuni sword|65|70|49|54
       }
       return;
     }
+    const tm = (location.hash.match(/[?&#]ID=(\d+)/i) || [])[1] || null;
+    const snapOld = tm ? loadTradeSnap(tm) : null;
+    const snap = { items: {}, edits: Object.assign({}, snapOld && snapOld.edits), src: id };
     for (const col of cols) {
-      let total = 0, unlisted = 0, rows = 0;
+      let total = 0, unlisted = 0, rows = 0, edited = 0;
       for (const nameEl of col.querySelectorAll('.cont .name')) {
+        if (nameEl.querySelector('[data-flipr-w3="row"] input')) continue; // being edited: leave it alone
         const c = nameEl.cloneNode(true);
         c.querySelectorAll('[data-flipr-w3]').forEach((e) => e.remove());
         const it = tradeRowItem(c.textContent);
         if (!it) continue;
         rows += 1;
-        if (w3Page.err) continue; // list unavailable: only the total line says so, never a row of "not listed"
-        const unit = pricelistUnit(w3Page.items, it.name, it.qty);
-        if (unit == null) unlisted += 1; else total += unit * it.qty;
-        const text = unit == null ? 'w3: not listed' : 'w3 ' + money(unit * it.qty);
         let tag = nameEl.querySelector('[data-flipr-w3="row"]');
         if (!tag) {
           tag = document.createElement('span');
           tag.setAttribute('data-flipr-w3', 'row');
-          tag.style.cssText = 'margin-left:6px;color:#8bd;font-size:11px;';
+          tag.style.cssText = 'margin-left:6px;font-size:11px;cursor:pointer;';
+          tag.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); startTradePriceEdit(tag, nameEl, tm); });
           nameEl.appendChild(tag);
         }
+        if (w3Page.err && snap.edits[normalize(it.name)] == null) continue; // list unavailable: only the total line says so
+        const nk = normalize(it.name);
+        const hand = snap.edits[nk];
+        const unit = hand != null ? hand : pricelistUnit(w3Page.items, it.name, it.qty);
+        if (unit == null) unlisted += 1;
+        else { total += unit * it.qty; snap.items[nk] = { name: it.name, unit, edited: hand != null }; }
+        if (hand != null) edited += 1;
+        const text = unit == null ? 'w3: not listed' : 'w3 ' + money(unit * it.qty) + (hand != null ? ' \u270E' : '');
+        const color = hand != null ? '#e8b44a' : '#88bbdd';
         if (tag.textContent !== text) tag.textContent = text;
+        if (tag.style.color !== color) tag.style.color = color;
+        tag.title = (unit == null ? 'Not on the pricelist. ' : money(unit) + ' each. ') + 'Click to set your own price for this trade.';
       }
       let sum = col.querySelector('[data-flipr-w3="total"]');
       if (!rows) { if (sum) sum.remove(); continue; }
       if (!sum) {
         sum = document.createElement('div');
         sum.setAttribute('data-flipr-w3', 'total');
-        sum.style.cssText = 'color:#8bd;font-size:12px;padding:4px 0;';
+        sum.style.cssText = 'color:#88bbdd;font-size:12px;padding:4px 0;';
         col.appendChild(sum);
       }
       const st = w3Page.err ? 'weav3r pricelist unavailable (' + w3Page.err + ')'
-        : 'weav3r pricelist (' + id + ') total ' + money(total) + (unlisted ? ' - ' + unlisted + ' not listed' : '');
+        : 'weav3r pricelist (' + id + ') total ' + money(total) + (unlisted ? ' - ' + unlisted + ' not listed' : '') + (edited ? ' - ' + edited + ' edited' : '');
       if (sum.textContent !== st) sum.textContent = st;
     }
+    if (tm && Object.keys(snap.items).length) saveTradeSnap(tm, snap);
+  }
+
+  // Click a price tag to type your own unit price for that item on THIS trade (a
+  // friend's discount, a markup for a stranger). Empty = back to the pricelist.
+  function startTradePriceEdit(tag, nameEl, tradeId) {
+    if (tag.querySelector('input') || !tradeId) return;
+    const c = nameEl.cloneNode(true);
+    c.querySelectorAll('[data-flipr-w3]').forEach((e) => e.remove());
+    const it = tradeRowItem(c.textContent);
+    if (!it) return;
+    const nk = normalize(it.name);
+    const snap = loadTradeSnap(tradeId) || { items: {}, edits: {}, src: w3Page.id };
+    const cur = snap.items[nk] ? snap.items[nk].unit : '';
+    tag.textContent = '';
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.inputMode = 'numeric'; inp.value = String(cur);
+    inp.title = 'Price per item. Enter = save, Esc = cancel, empty = use the pricelist.';
+    inp.style.cssText = 'width:84px;padding:1px 4px;font-size:11px;background:#111;color:#eee;border:1px solid #666;border-radius:3px;';
+    tag.appendChild(inp);
+    inp.focus(); inp.select();
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      if (save) {
+        const m = loadTradeSnaps();
+        const cur2 = m[String(tradeId)] || { items: {}, edits: {}, src: w3Page.id };
+        const v = parsePriceInput(inp.value);
+        cur2.edits = cur2.edits || {};
+        if (v == null) delete cur2.edits[nk]; else cur2.edits[nk] = v;
+        if (v == null && cur2.items) delete cur2.items[nk];
+        m[String(tradeId)] = Object.assign(cur2, { at: Date.now() });
+        writeJSON(TRADE_PRICES_KEY, m);
+      }
+      inp.remove();
+      annotateTradePage();
+    };
+    inp.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); else if (e.key === 'Escape') finish(false); });
+    inp.addEventListener('blur', () => finish(true));
+    inp.addEventListener('click', (e) => e.stopPropagation());
   }
 
   const tradePricing = new Set(); // trade ids being priced, or already tried this page load
@@ -9775,9 +9855,16 @@ yasukuni sword|65|70|49|54
     return true;
   }
   async function runPricelistTrade(tradeId, mine, theirs, ctx) {
-    let mode = settings.tradePricelist;
+    // The prices the pending trade page showed (pricelist + any hand edits) win: no
+    // prompt, no fetch. Only used when that page was open for this trade.
+    const snap = loadTradeSnap(tradeId);
+    let snapList = null;
     let id = null;
-    if (mode === 'ask') {
+    let mode = settings.tradePricelist;
+    if (snap) {
+      snapList = Object.values(snap.items).map((x) => ({ name: x.name, buyPrice: x.unit }));
+      id = snap.src;
+    } else if (mode === 'ask') {
       const c = await askPricelistChoice({ tradeId, partnerName: theirs.name, partnerId: ctx.partnerId, selfId: ctx.selfId, itemTypes: mine.items.length + theirs.items.length });
       if (!c) {
         markTradeProcessed(tradeId);
@@ -9794,12 +9881,12 @@ yasukuni sword|65|70|49|54
       }
     } else if (mode === 'self') id = ctx.selfId;
     else if (mode === 'partner') id = ctx.partnerId;
-    if (!/^\d{1,10}$/.test(String(id || ''))) {
+    if (!snap && !/^\d{1,10}$/.test(String(id || ''))) {
       recordTradeAttempt(tradeId, 'pricelist-no-id', { mode });
       showToast('FLIPR: could not read the Torn ID for the pricelist on trade #' + tradeId + ' - set Settings > Player trades to "Ask each time" to type it');
       return;
     }
-    const res = await FLIPR_W3.pricelist(id);
+    const res = snapList ? { items: snapList } : await FLIPR_W3.pricelist(id);
     if (res.error) {
       recordTradeAttempt(tradeId, 'pricelist-error', { error: res.error });
       showToast('FLIPR: no pricelist for ' + id + ' (' + res.error + ') - trade #' + tradeId + ' not priced; it retries when you reload the page');
@@ -9824,6 +9911,7 @@ yasukuni sword|65|70|49|54
     plan.buys.forEach((b, i) => {
       const lot = addLot(b.name, b.qty, b.unitCost, 'trade:' + tradeId, null, null, undefined, undefined, 'trade:' + tradeId + ':b' + i);
       if (!lot) { failed += 1; return; }
+      lot.w3 = Math.round(b.w3); // the shown weav3r price, kept as a sell reference (stamped in Holdings)
       made.push({ lot, qty: b.qty, i });
       total += b.qty * b.unitCost;
     });
@@ -9844,7 +9932,7 @@ yasukuni sword|65|70|49|54
     recordTradeAttempt(tradeId, 'recorded-pricelist', { kind: plan.kind, buys: plan.buys.length, sales: plan.sales.length, failed });
     renderAll();
     const n = plan.buys.length + plan.sales.length;
-    showToast('FLIPR logged trade #' + tradeId + ' priced from ' + id + "'s weav3r pricelist: " + n + ' item' + (n === 1 ? '' : 's') + ', ' + money(total) + (failed ? ' (' + failed + ' failed)' : ''),
+    showToast('FLIPR logged trade #' + tradeId + (snap ? ' at the prices shown on the trade (pricelist ' + id + (Object.keys(snap.edits || {}).length ? ', ' + Object.keys(snap.edits).length + ' edited' : '') + '): ' : ' priced from ' + id + "'s weav3r pricelist: ") + n + ' item' + (n === 1 ? '' : 's') + ', ' + money(total) + (failed ? ' (' + failed + ' failed)' : ''),
       plan.kind === 'buy' ? () => { for (const m of made) undoLotQty(m.lot.id, m.qty); } : undefined);
   }
 
