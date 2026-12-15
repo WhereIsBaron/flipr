@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.57.0
+// @version      2.58.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -21,7 +21,7 @@
 // @connect      identitytoolkit.googleapis.com
 // @connect      securetoken.googleapis.com
 // @connect      firestore.googleapis.com
-// @antifeature  tracking The Item Market "Bazaar Prices" panel (Settings tick, on by default) sends only the item id you are viewing to weav3r.dev. Opt-in Cloud sync (off by default) backs up your own FLIPR data, and opt-in debug uploads send diagnostics (holdings and sales only if you tick it), to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
+// @antifeature  tracking The Item Market "Bazaar Prices" panel (Settings tick, on by default) sends only the item id you are viewing to weav3r.dev. Pricing a multi-item trade from a weav3r pricelist (asks first) sends only that pricelist owner's player ID to weav3r.dev. Opt-in Cloud sync (off by default) backs up your own FLIPR data, and opt-in debug uploads send diagnostics (holdings and sales only if you tick it), to the maintainer's database; your key is sent once to confirm your Torn ID and is not stored
 // @license      MIT
 // ==/UserScript==
 
@@ -42,6 +42,9 @@
 // item you are viewing. It sends ONLY that item id - never your Torn key, name or
 // any of your data - and the Torn key is only ever sent to api.torn.com. Off = no
 // requests at all.
+// TRADE PRICELIST (asks before the first use): to value a trade with several item
+// types, FLIPR can read ONE player's public weav3r pricelist (yours or your trade
+// partner's, your choice). Only that player's ID goes to weav3r.dev, cached 1 hour.
 //
 // CLOUD SYNC (opt-in, OFF by default): together with the opt-in debug upload
 // below, the only data FLIPR ever sends off the
@@ -132,7 +135,37 @@ const FLIPR_W3 = (() => {
       return { listings: Array.isArray(d.listings) ? d.listings : [] };
     } catch (e) { return { error: 'unexpected response' }; }
   }
-  return { listings, cooldownLeftMs };
+  // A player's weav3r pricelist (documented GET /api/pricelist/{id}, public, JSON array
+  // of { itemId, name, buyPrice, bulkThreshold, bulkBuyPrice }). Cached an hour per id
+  // so a trade page never costs more than one call. -> { items } | { error, missing? }
+  // 404 = that player has no pricelist. Like listings(), an error is NEVER "empty".
+  const PL_TTL_MS = 60 * 60 * 1000;
+  async function pricelist(playerId) {
+    const id = String(playerId || '').trim();
+    if (!/^\d{1,10}$/.test(id)) return { error: 'bad player id' };
+    const ck = 'flipr_w3pl_' + id;
+    try {
+      const c = JSON.parse(get(ck, '') || 'null');
+      if (c && Array.isArray(c.items) && Date.now() - Number(c.at) < PL_TTL_MS) return { items: c.items };
+    } catch (e) { /* refetch */ }
+    const left = cooldownLeftMs();
+    if (left > 0) return { error: 'rate limited', cooldownMs: left };
+    const r = await raw('https://weav3r.dev/api/pricelist/' + id);
+    if (r.status === 429) { set(COOL_NAME, Date.now() + COOLDOWN_MS); return { error: 'rate limited', cooldownMs: COOLDOWN_MS }; }
+    if (r.status === 404) return { error: 'no pricelist', missing: true };
+    if (!r.status) return { error: r.err || 'network error' };
+    if (r.status < 200 || r.status >= 300) return { error: 'HTTP ' + r.status };
+    try {
+      const d = JSON.parse(r.text);
+      if (!Array.isArray(d)) return { error: 'unexpected response' };
+      const items = d
+        .filter((x) => x && typeof x.name === 'string' && Number(x.buyPrice) > 0)
+        .map((x) => ({ name: x.name, buyPrice: Number(x.buyPrice), bulkThreshold: Number(x.bulkThreshold) || 0, bulkBuyPrice: Number(x.bulkBuyPrice) || 0 }));
+      try { set(ck, JSON.stringify({ at: Date.now(), items })); } catch (e) { /* cache is optional */ }
+      return { items };
+    } catch (e) { return { error: 'unexpected response' }; }
+  }
+  return { listings, pricelist, cooldownLeftMs };
 })();
 
 (async () => {
@@ -143,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.57.0';
+  const SCRIPT_VERSION = '2.58.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -936,6 +969,7 @@ const FLIPR_W3 = (() => {
         // Record completed player trades (trade.php) as buys/sales (see the PLAYER
         // TRADE LOG section). On by default.
         trackTrades: typeof parsed.trackTrades === 'boolean' ? parsed.trackTrades : true,
+        tradePricelist: ['ask', 'self', 'partner', 'off'].includes(parsed.tradePricelist) ? parsed.tradePricelist : 'ask',
         // Manual-scan mode. When ON, FLIPR does NOT run the repeating API log
         // poll and does NOT poll on page load - the capture path is the instant
         // on-page detection (if that box is on, it catches a buy the moment it
@@ -993,7 +1027,7 @@ const FLIPR_W3 = (() => {
         showToasts: typeof parsed.showToasts === 'boolean' ? parsed.showToasts : true,
       };
     } catch (e) {
-      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, minBuyPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false, showToasts: true };
+      return { feeMode: 'bazaar', collapsed: false, scanPageText: true, holdingsMode: 'separate', marketTaxHelper: true, marketQuality: true, trackTrades: true, tradePricelist: 'ask', manualScan: isPDA(), launcherMode: 'float', dockIndex: null, activeTab: 'main', panelPos: null, collapsedPos: null, panelSize: null, pointsSellPrice: 0, minBuyPrice: 0, profitsOrder: readProfitsOrder(null), closedSections: [], publicLook: false, showToasts: true };
     }
   }
 
@@ -1474,7 +1508,7 @@ const FLIPR_W3 = (() => {
       let holdingsModeChanged = false;
       let launcherModeChanged = false;
       let marketQualityChanged = false;
-      for (const k of ['feeMode', 'holdingsMode', 'scanPageText', 'marketTaxHelper', 'marketQuality', 'trackTrades', 'launcherMode', 'minBuyPrice', 'manualScan', 'pointsSellPrice', 'showToasts']) {
+      for (const k of ['feeMode', 'holdingsMode', 'scanPageText', 'marketTaxHelper', 'marketQuality', 'trackTrades', 'tradePricelist', 'launcherMode', 'minBuyPrice', 'manualScan', 'pointsSellPrice', 'showToasts']) {
         if (settings[k] !== incoming[k]) {
           if (k === 'holdingsMode') holdingsModeChanged = true;
           if (k === 'launcherMode') launcherModeChanged = true;
@@ -5182,6 +5216,17 @@ const FLIPR_W3 = (() => {
             </label>${q('trades')}
           </div>
           <div class="flipr-hint">Logs money-for-item trades as buys or sales.</div>
+          <div class="flipr-opt">
+            <label>Price multi-item trades from a weav3r pricelist
+              <select id="flipr-trade-pricelist">
+                <option value="ask">Ask each time</option>
+                <option value="self">My pricelist</option>
+                <option value="partner">Trade partner's pricelist</option>
+                <option value="off">Never</option>
+              </select>
+            </label>
+          </div>
+          <div class="flipr-hint">For trades with several item types or an item-for-item swap. Splits the money across the items using that player's weav3r prices. Only the pricelist owner's player ID is sent to weav3r.dev; the prices are their buy prices, so check them if they look off.</div>
         </div>
         <div class="flipr-section">
           <h4>Launcher</h4>
@@ -5997,6 +6042,12 @@ const FLIPR_W3 = (() => {
     saveSettings(settings);
     if (settings.trackTrades) scanTradeLog(); // re-read the trade currently open, if any
   });
+
+  const plSel = $('#flipr-trade-pricelist');
+  if (plSel) {
+    plSel.value = settings.tradePricelist;
+    plSel.addEventListener('change', () => { settings.tradePricelist = plSel.value; saveSettings(settings); });
+  }
 
   $('#flipr-show-toasts').checked = settings.showToasts !== false;
   $('#flipr-show-toasts').addEventListener('change', (e) => {
@@ -9495,6 +9546,178 @@ yasukuni sword|65|70|49|54
     return { name, money, items, resolved: hasMoney };
   }
 
+  // ---- Trades priced from a weav3r pricelist -------------------------------------
+  // A pricelist row is what its owner BUYS an item at (buyPrice, or bulkBuyPrice from
+  // bulkThreshold units up). Used to split a trade's money across several item types,
+  // or to value an item-for-item swap, when FLIPR has no price of its own.
+  function pricelistUnit(list, name, qty) {
+    const n = normalize(name);
+    const row = (list || []).find((r) => normalize(r.name) === n);
+    if (!row) return null;
+    const bulk = Number(row.bulkBuyPrice), th = Number(row.bulkThreshold);
+    const p = bulk > 0 && th > 0 && qty >= th ? bulk : Number(row.buyPrice);
+    return p > 0 ? p : null;
+  }
+  // Pure. null = not a shape we price (single-item trades keep their real-price path).
+  // { kind, missing:[names] } = right shape but some item is not on the list.
+  // { kind, buys:[{name,qty,unitCost}], sales:[{name,qty,proceeds}] } = ready to book.
+  function planTradePricing(mine, theirs, list) {
+    let kind = null;
+    if (mine.money > 0 && !mine.items.length && !theirs.money && theirs.items.length >= 2) kind = 'buy';
+    else if (mine.items.length >= 2 && !mine.money && theirs.money > 0 && !theirs.items.length) kind = 'sell';
+    else if (mine.items.length && theirs.items.length && !mine.money && !theirs.money) kind = 'swap';
+    if (!kind) return null;
+    const rows = (items) => items.map((it) => ({ name: it.name, qty: it.qty, unit: pricelistUnit(list, it.name, it.qty) }));
+    const got = rows(theirs.items), gave = rows(mine.items);
+    const missing = [...got, ...gave].filter((r) => r.unit == null).map((r) => r.name);
+    if (missing.length) return { kind, missing };
+    const value = (rs) => rs.reduce((t, r) => t + r.qty * r.unit, 0);
+    const buys = [], sales = [];
+    if (kind === 'buy') {
+      const k = mine.money / value(got);
+      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit * k });
+    } else if (kind === 'sell') {
+      const k = theirs.money / value(gave);
+      let left = theirs.money;
+      gave.forEach((r, i) => {
+        const p = i === gave.length - 1 ? left : Math.round(r.qty * r.unit * k);
+        left -= p;
+        sales.push({ name: r.name, qty: r.qty, proceeds: p });
+      });
+    } else {
+      for (const r of gave) sales.push({ name: r.name, qty: r.qty, proceeds: r.qty * r.unit });
+      for (const r of got) buys.push({ name: r.name, qty: r.qty, unitCost: r.unit });
+    }
+    return { kind, buys, sales };
+  }
+
+  // Asks whose pricelist to use. Resolves { mode: 'self'|'partner'|'custom', id, remember }
+  // or null (skip). Text only (textContent), no HTML from the page.
+  function askPricelistChoice(info) {
+    return new Promise((resolve) => {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;';
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#1c1c1c;color:#eee;border:1px solid #3a3a3a;border-radius:8px;padding:14px 16px;max-width:360px;width:calc(100% - 32px);box-shadow:0 8px 30px rgba(0,0,0,.6);';
+      const add = (tag, text, css) => { const e = document.createElement(tag); if (text) e.textContent = text; if (css) e.style.cssText = css; box.appendChild(e); return e; };
+      add('div', 'Price this trade from a weav3r pricelist?', 'font-weight:700;margin-bottom:6px;');
+      add('div', 'Trade #' + info.tradeId + ' has ' + info.itemTypes + ' item types FLIPR cannot price by itself. A weav3r pricelist can value them. Whose pricelist should FLIPR use? Only that player ID is sent to weav3r.dev.', 'margin-bottom:10px;color:#ccc;');
+      let remember = null;
+      const done = (v) => { wrap.remove(); resolve(v); };
+      const btn = (label, onClick) => {
+        const b = add('button', label, 'display:block;width:100%;margin:4px 0;padding:7px 10px;background:#3a3a3a;color:#eee;border:0;border-radius:4px;cursor:pointer;text-align:left;');
+        b.type = 'button';
+        b.addEventListener('click', onClick);
+        return b;
+      };
+      const pick = (mode, id) => done({ mode, id, remember: !!(remember && remember.checked) && mode !== 'custom' });
+      if (info.selfId) btn('My pricelist (' + info.selfId + ')', () => pick('self', info.selfId));
+      if (info.partnerId) btn((info.partnerName || 'Trade partner') + "'s pricelist (" + info.partnerId + ')', () => pick('partner', info.partnerId));
+      const row = add('div', '', 'display:flex;gap:6px;margin:4px 0;');
+      const inp = document.createElement('input');
+      inp.type = 'text'; inp.inputMode = 'numeric'; inp.placeholder = 'Another player ID';
+      inp.style.cssText = 'flex:1;padding:6px;background:#111;color:#eee;border:1px solid #444;border-radius:4px;';
+      const go = document.createElement('button');
+      go.type = 'button'; go.textContent = 'Use';
+      go.style.cssText = 'padding:6px 12px;background:#3a3a3a;color:#eee;border:0;border-radius:4px;cursor:pointer;';
+      go.addEventListener('click', () => { const v = inp.value.trim(); if (/^\d{1,10}$/.test(v)) pick('custom', v); else inp.style.borderColor = '#c55'; });
+      row.appendChild(inp); row.appendChild(go);
+      const lab = add('label', '', 'display:block;margin:8px 0 4px;color:#bbb;');
+      remember = document.createElement('input');
+      remember.type = 'checkbox';
+      lab.appendChild(remember);
+      lab.appendChild(document.createTextNode(' Remember my choice (change it in Settings)'));
+      btn('Skip this trade', () => done(null));
+      wrap.appendChild(box);
+      (document.body || document.documentElement).appendChild(wrap);
+    });
+  }
+
+  const tradePricing = new Set(); // trade ids being priced, or already tried this page load
+  // true = this trade is a pricelist candidate and is now being handled (the caller
+  // must NOT mark it processed or toast "not auto-priced").
+  function tryPricelistTrade(tradeId, mine, theirs, ctx) {
+    if (settings.tradePricelist === 'off') return false;
+    if (!planTradePricing(mine, theirs, [])) return false;
+    if (tradePricing.has(tradeId)) return true;
+    tradePricing.add(tradeId);
+    runPricelistTrade(tradeId, mine, theirs, ctx).catch((e) => { Diag.error('pricelistTrade', e); });
+    return true;
+  }
+  async function runPricelistTrade(tradeId, mine, theirs, ctx) {
+    let mode = settings.tradePricelist;
+    let id = null;
+    if (mode === 'ask') {
+      const c = await askPricelistChoice({ tradeId, partnerName: theirs.name, partnerId: ctx.partnerId, selfId: ctx.selfId, itemTypes: mine.items.length + theirs.items.length });
+      if (!c) {
+        markTradeProcessed(tradeId);
+        recordTradeAttempt(tradeId, 'pricelist-skipped');
+        showToast('FLIPR: trade #' + tradeId + ' not priced (skipped) - log it by hand if you want it tracked');
+        return;
+      }
+      mode = c.mode; id = c.id;
+      if (c.remember) {
+        settings.tradePricelist = mode;
+        saveSettings(settings);
+        const sel = document.getElementById('flipr-trade-pricelist');
+        if (sel) sel.value = mode;
+      }
+    } else if (mode === 'self') id = ctx.selfId;
+    else if (mode === 'partner') id = ctx.partnerId;
+    if (!/^\d{1,10}$/.test(String(id || ''))) {
+      recordTradeAttempt(tradeId, 'pricelist-no-id', { mode });
+      showToast('FLIPR: could not read the Torn ID for the pricelist on trade #' + tradeId + ' - set Settings > Player trades to "Ask each time" to type it');
+      return;
+    }
+    const res = await FLIPR_W3.pricelist(id);
+    if (res.error) {
+      recordTradeAttempt(tradeId, 'pricelist-error', { error: res.error });
+      showToast('FLIPR: no pricelist for ' + id + ' (' + res.error + ') - trade #' + tradeId + ' not priced; it retries when you reload the page');
+      return;
+    }
+    const plan = planTradePricing(mine, theirs, res.items);
+    if (plan.missing) {
+      markTradeProcessed(tradeId);
+      recordTradeAttempt(tradeId, 'pricelist-missing', { n: plan.missing.length });
+      showToast('FLIPR: not on ' + id + "'s pricelist: " + plan.missing.slice(0, 3).join(', ') + (plan.missing.length > 3 ? ' +' + (plan.missing.length - 3) + ' more' : '') + ' - trade #' + tradeId + ' not priced');
+      return;
+    }
+    const tsSeconds = acceptedTsSeconds(document.body ? document.body.textContent : '');
+    const lotsBefore = JSON.parse(JSON.stringify(lots));
+    let total = 0;
+    let failed = 0;
+    // Sales first, so a received copy of the same item cannot be sold in the same trade.
+    plan.sales.forEach((x, i) => {
+      if (recordSale(x.name, x.qty, x.proceeds, 0, 'trade', tsSeconds, null, undefined, 'trade:' + tradeId + ':s' + i)) total += x.proceeds; else failed += 1;
+    });
+    const made = [];
+    plan.buys.forEach((b, i) => {
+      const lot = addLot(b.name, b.qty, b.unitCost, 'trade:' + tradeId, null, null, undefined, undefined, 'trade:' + tradeId + ':b' + i);
+      if (!lot) { failed += 1; return; }
+      made.push({ lot, qty: b.qty, i });
+      total += b.qty * b.unitCost;
+    });
+    if (plan.buys.length && !saveLots(lots)) {
+      lots = lotsBefore;
+      saveLots(lots);
+      // Sales (swap) are already booked and cannot be taken back here: mark the trade
+      // done so a reload cannot book them twice.
+      if (plan.sales.length) markTradeProcessed(tradeId);
+      recordTradeAttempt(tradeId, 'record-failed');
+      return;
+    }
+    for (const m of made) {
+      journalEvent({ t: 'buy', key: 'trade:' + tradeId + ':b' + m.i, kind: 'trade', q: m.qty, lot: m.lot.id,
+        name: normalize(m.lot.itemName), cost: Math.round(m.lot.unitCost), statsKey: m.lot.statsKey ?? null });
+    }
+    markTradeProcessed(tradeId);
+    recordTradeAttempt(tradeId, 'recorded-pricelist', { kind: plan.kind, buys: plan.buys.length, sales: plan.sales.length, failed });
+    renderAll();
+    const n = plan.buys.length + plan.sales.length;
+    showToast('FLIPR logged trade #' + tradeId + ' priced from ' + id + "'s weav3r pricelist: " + n + ' item' + (n === 1 ? '' : 's') + ', ' + money(total) + (failed ? ' (' + failed + ' failed)' : ''),
+      plan.kind === 'buy' ? () => { for (const m of made) undoLotQty(m.lot.id, m.qty); } : undefined);
+  }
+
   // The "14:54:57 - 03/07/26" (DD/MM/YY) stamp next to the accepted line, read as
   // epoch ms. Torn may print trade times in TCT (UTC) or in your local timezone
   // depending on your account's time setting, and the page doesn't say which, so of
@@ -9698,6 +9921,18 @@ yasukuni sword|65|70|49|54
       renderAll();
       showToast(`FLIPR logged trade sale: ${it.qty}\u00D7 ${it.name} for ${money(theirs.money)} (no tax)`);
       return;
+    }
+
+    // Several item types, or an item-for-item swap: price it from a weav3r pricelist
+    // when the player opts in (it asks whose list; see tryPricelistTrade).
+    {
+      const theirsEl = theirs === sides[0] ? left : right;
+      let partnerId = null;
+      for (const a of theirsEl.querySelectorAll('a[href*="XID="]')) {
+        const m = (a.getAttribute('href') || '').match(/XID=(\d+)/);
+        if (m) { partnerId = m[1]; break; }
+      }
+      if (tryPricelistTrade(tradeId, mine, theirs, { partnerId, selfId: self.id || null })) return;
     }
 
     // Everything else is noted, not priced - marking it done so it can't re-toast.
