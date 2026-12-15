@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.61.0
+// @version      2.61.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.61.0';
+  const SCRIPT_VERSION = '2.61.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -9786,6 +9786,16 @@ yasukuni sword|65|70|49|54
         const color = hand != null ? '#e8b44a' : '#88bbdd';
         if (tag.textContent !== text) tag.textContent = text;
         if (tag.style.color !== color) tag.style.color = color;
+        let rv = nameEl.querySelector('[data-flipr-w3="revert"]');
+        if (hand != null && !rv) {
+          rv = document.createElement('span');
+          rv.setAttribute('data-flipr-w3', 'revert');
+          rv.textContent = '\u21BA';
+          rv.title = 'Put this item back to the pricelist price';
+          rv.style.cssText = 'margin-left:4px;font-size:12px;color:#e8b44a;cursor:pointer;';
+          rv.addEventListener('click', (ev) => { ev.preventDefault(); ev.stopPropagation(); setTradeEdit(tm, nk, null); annotateTradePage(); });
+          tag.after(rv);
+        } else if (hand == null && rv) rv.remove();
         tag.title = (unit == null ? 'Not on the pricelist. ' : money(unit) + ' each. ') + 'Click to set your own price for this trade.';
       }
       let sum = col.querySelector('[data-flipr-w3="total"]');
@@ -9805,6 +9815,16 @@ yasukuni sword|65|70|49|54
 
   // Click a price tag to type your own unit price for that item on THIS trade (a
   // friend's discount, a markup for a stranger). Empty = back to the pricelist.
+  // v = a price to use for this item on this trade, or null = back to the pricelist.
+  function setTradeEdit(tradeId, nk, v) {
+    const m = loadTradeSnaps();
+    const cur = m[String(tradeId)] || { items: {}, edits: {}, src: w3Page.id };
+    cur.edits = cur.edits || {};
+    if (v == null) { delete cur.edits[nk]; if (cur.items) delete cur.items[nk]; } else cur.edits[nk] = v;
+    m[String(tradeId)] = Object.assign(cur, { at: Date.now() });
+    writeJSON(TRADE_PRICES_KEY, m);
+  }
+
   function startTradePriceEdit(tag, nameEl, tradeId) {
     if (tag.querySelector('input') || !tradeId) return;
     const c = nameEl.cloneNode(true);
@@ -9825,16 +9845,7 @@ yasukuni sword|65|70|49|54
     const finish = (save) => {
       if (done) return;
       done = true;
-      if (save) {
-        const m = loadTradeSnaps();
-        const cur2 = m[String(tradeId)] || { items: {}, edits: {}, src: w3Page.id };
-        const v = parsePriceInput(inp.value);
-        cur2.edits = cur2.edits || {};
-        if (v == null) delete cur2.edits[nk]; else cur2.edits[nk] = v;
-        if (v == null && cur2.items) delete cur2.items[nk];
-        m[String(tradeId)] = Object.assign(cur2, { at: Date.now() });
-        writeJSON(TRADE_PRICES_KEY, m);
-      }
+      if (save) setTradeEdit(tradeId, nk, parsePriceInput(inp.value));
       inp.remove();
       annotateTradePage();
     };
