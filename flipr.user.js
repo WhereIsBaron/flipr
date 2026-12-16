@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.64.0
+// @version      2.64.1
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.64.0';
+  const SCRIPT_VERSION = '2.64.1';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2671,6 +2671,7 @@ const FLIPR_W3 = (() => {
   }
   // One-time move to FLIPR's own project: sign in again with the saved Torn key (sent once, as on
   // enable) and start from a clean sync base; the data was copied across server side.
+  let cloudMigrateError = '';
   async function cloudMigrateAuth() {
     if (!cloudEnabled() || !cloudAuthStale()) return;
     const key = getApiKey();
@@ -2679,7 +2680,11 @@ const FLIPR_W3 = (() => {
       await cloudSignIn(key);
       cloudDropBase();
       cloudIdToken = null; cloudIdTokenExpiry = 0;
-    } catch (e) { /* offline or server busy: stays paused, retried next load */ }
+    } catch (e) {
+      // Offline or busy: stays paused and retries next load. A refusal (e.g. key without Inventory) is shown.
+      cloudMigrateError = /permission|too old|rejected/i.test(String(e && e.message)) ? String(e.message) : '';
+      if (typeof cloudRefreshStatus === 'function') cloudRefreshStatus();
+    }
   }
   async function cloudCheckVersion() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
@@ -6402,6 +6407,12 @@ const FLIPR_W3 = (() => {
     if (on) {
       const pid = CloudSync.playerId;
       statusEl.textContent = pid ? ('On. Synced as player ' + pid + '.') : 'On.';
+      if (cloudAuthStale() && cloudMigrateError) {
+        statusEl.textContent = 'Sync paused: ' + cloudMigrateError + ' ';
+        const a = document.createElement('a');
+        a.href = CUSTOM_KEY_URL; a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'Make a FLIPR key';
+        statusEl.appendChild(a);
+      }
       if (del) del.style.display = '';
     } else {
       statusEl.textContent = 'Off.';
