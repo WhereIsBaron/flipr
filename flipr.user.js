@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.64.1
+// @version      2.64.2
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.64.1';
+  const SCRIPT_VERSION = '2.64.2';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -5324,7 +5324,7 @@ const FLIPR_W3 = (() => {
               </select>
             </label>
           </div>
-          <div class="flipr-hint">For trades with several item types or an item-for-item swap. Splits the money across the items using that player's weav3r prices, and shows those prices on the pending trade page. Only the pricelist owner's player ID is sent to weav3r.dev; the prices are their buy prices, so check them if they look off.</div>
+          <div class="flipr-hint">For trades with several item types. Splits the money across the items using that player's weav3r prices (a swap with no money is logged at $0 cost instead, for you to set by hand), and shows those prices on the pending trade page. Only the pricelist owner's player ID is sent to weav3r.dev; the prices are their buy prices, so check them if they look off.</div>
         </div>
         <div class="flipr-section">
           <h4>Launcher</h4>
@@ -10044,9 +10044,36 @@ yasukuni sword|65|70|49|54
   const tradePricing = new Set(); // trade ids being priced, or already tried this page load
   // true = this trade is a pricelist candidate and is now being handled (the caller
   // must NOT mark it processed or toast "not auto-priced").
+  // An item-for-item swap has no money to split and no fair price, so it is logged with
+  // NO cost basis: what you received goes into Holdings at $0 (click its price to set
+  // the real cost) and what you gave is left alone for you to sell or remove by hand.
+  function recordSwapNoBasis(tradeId, theirs, gaveCount) {
+    const lotsBefore = JSON.parse(JSON.stringify(lots));
+    let n = 0;
+    theirs.items.forEach((it, i) => {
+      if (addLot(it.name, it.qty, 0, 'trade:' + tradeId, null, null, theirs.name, undefined, 'trade:' + tradeId + ':b' + i)) n += 1;
+    });
+    if (!n || !saveLots(lots)) {
+      lots = lotsBefore;
+      saveLots(lots);
+      recordTradeAttempt(tradeId, 'record-failed');
+      return;
+    }
+    markTradeProcessed(tradeId);
+    recordTradeAttempt(tradeId, 'recorded-swap-no-basis', { received: n, gave: gaveCount });
+    renderAll();
+    showToast('FLIPR logged swap #' + tradeId + ': ' + n + ' item type(s) added to Holdings at $0. Click each price to set the cost, and sell or remove what you gave away by hand.');
+  }
   function tryPricelistTrade(tradeId, mine, theirs, ctx) {
+    const shape = planTradePricing(mine, theirs, []);
+    if (!shape) return false;
+    if (shape.kind === 'swap') {
+      if (tradePricing.has(tradeId)) return true;
+      tradePricing.add(tradeId);
+      recordSwapNoBasis(tradeId, theirs, mine.items.length);
+      return true;
+    }
     if (settings.tradePricelist === 'off') return false;
-    if (!planTradePricing(mine, theirs, [])) return false;
     if (tradePricing.has(tradeId)) return true;
     tradePricing.add(tradeId);
     runPricelistTrade(tradeId, mine, theirs, ctx).catch((e) => { Diag.error('pricelistTrade', e); });
