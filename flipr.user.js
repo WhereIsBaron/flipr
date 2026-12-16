@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.63.0
+// @version      2.64.0
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -17,7 +17,7 @@
 // @connect      api.torn.com
 // @connect      yata.yt
 // @connect      weav3r.dev
-// @connect      bustr-jail-bust-assistant.netlify.app
+// @connect      flipr-auth.netlify.app
 // @connect      identitytoolkit.googleapis.com
 // @connect      securetoken.googleapis.com
 // @connect      firestore.googleapis.com
@@ -54,7 +54,7 @@
 // to a private per-account document in the maintainer's Firebase, so their
 // desktop and the Torn PDA stay in sync. It is still never a game action, and
 // it is not sent to Torn. The user's API key is NEVER stored off-device: it
-// goes once to the bustr-auth sign-in function (which verifies it with Torn
+// goes once to the FLIPR sign-in function (flipr-auth) (which verifies it with Torn
 // and discards it) and the UI must keep saying so (API ToS). Access is
 // scoped to the user's own verified Torn id (server-mints a token for only
 // their own row), and the whole document is deleted when sync is turned off.
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.63.0';
+  const SCRIPT_VERSION = '2.64.0';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -252,9 +252,9 @@ const FLIPR_W3 = (() => {
   // verifies the user's Torn key server-side and mints a token scoped to the
   // user's OWN verified Torn id, so these cannot be used to read or write anyone
   // else's data (Firestore rules lock /flipr_users/<id> to that id).
-  const CLOUD_FUNCTION_URL = 'https://bustr-jail-bust-assistant.netlify.app/.netlify/functions/bustr-auth';
-  const CLOUD_FIREBASE_API_KEY = 'AIzaSyCw5UQGI-N1pEJZ7xg3OvO_elaTLQfeDYg';
-  const CLOUD_PROJECT_ID = 'bustr---jail-bust-assistant';
+  const CLOUD_FUNCTION_URL = 'https://flipr-auth.netlify.app/.netlify/functions/flipr-auth';
+  const CLOUD_FIREBASE_API_KEY = 'AIzaSyBRZMz6YzYsWo5uJQ6Hv-o-KOQ83g7a1D8';
+  const CLOUD_PROJECT_ID = 'flipr-ea83c';
   const CLOUD_TIMEOUT_MS = 20000;
   const CLOUD_PUSH_DEBOUNCE_MS = 4000;
   // Device-local cloud keys - NEVER uploaded (not in CLOUD_SYNC_KEYS) and never in
@@ -1662,8 +1662,8 @@ const FLIPR_W3 = (() => {
     return cloudAuth;
   };
   const cloudSaveAuth = (a) => {
-    cloudAuth = a || null;
-    try { if (a) Store.set(CLOUD_AUTH_KEY, JSON.stringify(a)); else Store.del(CLOUD_AUTH_KEY); } catch (e) { /* ignore */ }
+    cloudAuth = a ? { ...a, proj: CLOUD_PROJECT_ID } : null; // proj: which Firebase project these tokens belong to
+    try { if (a) Store.set(CLOUD_AUTH_KEY, JSON.stringify(cloudAuth)); else Store.del(CLOUD_AUTH_KEY); } catch (e) { /* ignore */ }
   };
   const cloudEnabled = () => { try { return Store.get(CLOUD_ENABLED_KEY, '0') === '1'; } catch (e) { return false; } };
   const setCloudEnabled = (on) => { try { Store.set(CLOUD_ENABLED_KEY, on ? '1' : '0'); } catch (e) { /* ignore */ } };
@@ -2566,7 +2566,8 @@ const FLIPR_W3 = (() => {
   const CLOUD_PULL_MIN_INTERVAL_MS = 3 * 60 * 1000;
   // Big accounts: a pull downloads, parses and merges multi-MB, so do it far less often on page loads.
   const CLOUD_PULL_BIG_INTERVAL_MS = 30 * 60 * 1000;
-  function cloudInitFromLoad() {
+  async function cloudInitFromLoad() {
+    if (cloudAvailable()) await cloudMigrateAuth();
     if (!cloudEnabled() || !cloudSignedIn() || !cloudAvailable()) return;
     // Manual-scan mode: the cloud reconcile waits for the "Scan now" button,
     // never on load.
@@ -2662,9 +2663,23 @@ const FLIPR_W3 = (() => {
   function updateInfo() {
     try { return JSON.parse(Store.get(UPDATE_INFO_KEY, '') || '{}') || {}; } catch (e) { return {}; }
   }
+  // Tokens from the old shared project (before FLIPR got its own) are useless here: sync waits for the re-sign-in below.
+  const cloudAuthStale = () => { const a = cloudLoadAuth(); return !!(a && a.proj !== CLOUD_PROJECT_ID); };
   function cloudBlocked() {
     const i = updateInfo();
-    return !!(i.min && verCmp(SCRIPT_VERSION, i.min) < 0);
+    return cloudAuthStale() || !!(i.min && verCmp(SCRIPT_VERSION, i.min) < 0);
+  }
+  // One-time move to FLIPR's own project: sign in again with the saved Torn key (sent once, as on
+  // enable) and start from a clean sync base; the data was copied across server side.
+  async function cloudMigrateAuth() {
+    if (!cloudEnabled() || !cloudAuthStale()) return;
+    const key = getApiKey();
+    if (!key) return; // no key saved: the player turns sync back on by hand
+    try {
+      await cloudSignIn(key);
+      cloudDropBase();
+      cloudIdToken = null; cloudIdTokenExpiry = 0;
+    } catch (e) { /* offline or server busy: stays paused, retried next load */ }
   }
   async function cloudCheckVersion() {
     if (!cloudEnabled() || !cloudSignedIn()) return;
