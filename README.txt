@@ -51,7 +51,7 @@ Nothing else is requested.
 Make a FLIPR-only key with this link (opens Torn's Custom Key Builder with just
 those three boxes ticked):
 
-    https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=FLIPR&user=basic,log&torn=items
+    https://www.torn.com/preferences.php#tab=api?step=addNewKey&title=FLIPR&user=basic,log,inventory&torn=items
 
 A key scoped this way cannot read your money, battle stats, messages or faction
 data. There is a shortcut to the same link inside the script, next to where you
