@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FLIPR: Flip Profit Tracker
 // @namespace    http://torn.city.com.dot.com.com
-// @version      2.64.2
+// @version      2.64.3
 // @description  Automatically logs what you paid for bazaar/item market purchases (via your own Torn API key) and warns you before you list them for less than a real profit, accounting for Torn's item market sales tax
 // @updateURL    https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
 // @downloadURL  https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js
@@ -176,7 +176,7 @@ const FLIPR_W3 = (() => {
   ////////////////////////////////////////////////////////////////////////////
 
   const DEBUG = false;
-  const SCRIPT_VERSION = '2.64.2';
+  const SCRIPT_VERSION = '2.64.3';
 
   const STORAGE_KEY = 'flipr_lots_v1';
   const SETTINGS_KEY = 'flipr_settings_v1';
@@ -2684,6 +2684,7 @@ const FLIPR_W3 = (() => {
       // Offline or busy: stays paused and retries next load. A refusal (e.g. key without Inventory) is shown.
       cloudMigrateError = /permission|too old|rejected/i.test(String(e && e.message)) ? String(e.message) : '';
       if (typeof cloudRefreshStatus === 'function') cloudRefreshStatus();
+      try { cloudShowUpdate(); } catch (e2) { /* panel not built yet: first draw happens later */ }
     }
   }
   async function cloudCheckVersion() {
@@ -6475,13 +6476,17 @@ const FLIPR_W3 = (() => {
       body.insertBefore(el, body.firstChild);
     }
     el.style.cssText = 'margin:0 0 8px;padding:6px 8px;border-radius:4px;font-size:11px;color:#fff;background:' + (blocked ? '#8a2a2a' : '#7a5a14');
-    el.textContent = (blocked
-      ? 'This FLIPR (v' + SCRIPT_VERSION + ') is too old - cloud sync is paused until you update. '
-      : 'FLIPR v' + i.latest + ' is out (you have v' + SCRIPT_VERSION + '). ') + (i.message ? i.message + ' ' : '');
+    // A stale sign-in (old project) is not a version problem: say what is actually wrong.
+    const staleOnly = blocked && !(i.min && verCmp(SCRIPT_VERSION, i.min) < 0);
+    el.textContent = (staleOnly
+      ? 'FLIPR cloud sync is paused: ' + (cloudMigrateError || 'it could not sign in again. Turn Cloud sync off and on, and paste a FLIPR key (Settings > Make a FLIPR key).') + ' '
+      : blocked
+        ? 'This FLIPR (v' + SCRIPT_VERSION + ') is too old - cloud sync is paused until you update. '
+        : 'FLIPR v' + i.latest + ' is out (you have v' + SCRIPT_VERSION + '). ') + (i.message ? i.message + ' ' : '');
     const a = document.createElement('a');
-    a.href = 'https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js';
+    a.href = staleOnly ? CUSTOM_KEY_URL : 'https://raw.githubusercontent.com/WhereIsBaron/flipr/main/flipr.user.js';
     a.target = '_blank'; a.rel = 'noopener';
-    a.textContent = 'Update now';
+    a.textContent = staleOnly ? 'Make a FLIPR key' : 'Update now';
     a.style.cssText = 'color:#fff;font-weight:700;text-decoration:underline';
     el.appendChild(a);
   }
